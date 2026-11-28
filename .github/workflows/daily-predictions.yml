@@ -33,10 +33,11 @@ jobs:
           LONG_ROUND_TRIP_COST: ${{ vars.LONG_ROUND_TRIP_COST || '0.002' }}
         run: python -m long_term.predict_daily
 
-  # GitHub-hosted jobs have a six-hour maximum. Four chained 5h59m30s
-  # waits provide a durable ~24-hour relay without keeping the app open.
+  # GitHub-hosted jobs have a six-hour maximum. Four chained waits produce
+  # a 24-hour relay; dispatch the next cycle only after predictions finish.
   wait_1:
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    needs: predict
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -45,7 +46,7 @@ jobs:
 
   wait_2:
     needs: wait_1
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -54,7 +55,7 @@ jobs:
 
   wait_3:
     needs: wait_2
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -63,7 +64,7 @@ jobs:
 
   wait_4:
     needs: wait_3
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -72,7 +73,7 @@ jobs:
 
   retrigger:
     needs: wait_4
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
