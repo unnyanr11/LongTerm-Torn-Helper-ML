@@ -18,6 +18,7 @@ class MultiModelForecastTests(unittest.TestCase):
         self.assertEqual(ALGORITHM_REGISTRY, {
             1: "ridge", 2: "elastic_net", 3: "random_forest",
             4: "extra_trees", 5: "hist_gradient_boosting", 6: "ensemble",
+            7: "ridge_elastic_blend",
         })
         for algorithm_id, family in ALGORITHM_REGISTRY.items():
             self.assertEqual(algorithm_id_for_family(family), algorithm_id)
@@ -58,7 +59,7 @@ class MultiModelForecastTests(unittest.TestCase):
         self.assertEqual(result["status"], "validated")
         self.assertIn(result["selected_model"], {
             "ridge", "elastic_net", "random_forest", "extra_trees",
-            "hist_gradient_boosting", "ensemble"
+            "hist_gradient_boosting", "ensemble", "ridge_elastic_blend"
         })
         self.assertGreaterEqual(result["holdout_folds"], 3)
         self.assertGreaterEqual(result["holdout"]["observations"], 3)
