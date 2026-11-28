@@ -18,25 +18,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  retrigger:
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    steps:
-      - name: Wait two hours from this run's start, then dispatch the next backtest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          sleep 7200
-          curl --fail-with-body --silent --show-error \
-            --request POST \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header "Accept: application/vnd.github+json" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$REPOSITORY/actions/workflows/backtesting.yml/dispatches" \
-            --data '{"ref":"main"}'
-
   backtest:
     if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -55,3 +36,60 @@ jobs:
         env:
           LONG_TERM_DATABASE_URL: ${{ secrets.LONG_TERM_DATABASE_URL }}
         run: python -m long_term.backtest
+
+  # Retrigger only after the workload succeeds. Four chained waits provide
+  # a 24-hour interval while keeping each hosted job below six hours.
+  wait_1:
+    needs: backtest
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: First six-hour relay
+        run: sleep 21570
+
+  wait_2:
+    needs: wait_1
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Second six-hour relay
+        run: sleep 21570
+
+  wait_3:
+    needs: wait_2
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Third six-hour relay
+        run: sleep 21570
+
+  wait_4:
+    needs: wait_3
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Fourth six-hour relay
+        run: sleep 21570
+
+  retrigger:
+    needs: wait_4
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch the next rolling-origin backtest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPOSITORY/actions/workflows/backtesting.yml/dispatches" \
+            --data '{"ref":"main"}'
