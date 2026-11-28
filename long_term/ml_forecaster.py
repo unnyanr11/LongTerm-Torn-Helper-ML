@@ -91,6 +91,15 @@ def _models():
             StandardScaler(), ElasticNet(alpha=0.001, l1_ratio=0.35, max_iter=10000,
                                          random_state=RANDOM_STATE),
         ),
+        # A separate two-model blend candidate. Both estimators are fitted only
+        # on each fold's training slice; equal weights are fixed before validation.
+        "ridge_elastic_blend": VotingRegressor(estimators=[
+            ("ridge", make_pipeline(StandardScaler(), Ridge(alpha=10.0))),
+            ("elastic_net", make_pipeline(
+                StandardScaler(), ElasticNet(alpha=0.001, l1_ratio=0.35,
+                                             max_iter=10000, random_state=RANDOM_STATE),
+            )),
+        ], weights=[0.5, 0.5], n_jobs=1),
         "random_forest": RandomForestRegressor(
             n_estimators=120, max_depth=5, min_samples_leaf=3,
             max_features=0.8, random_state=RANDOM_STATE, n_jobs=1,
