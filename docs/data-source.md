@@ -4,20 +4,20 @@
 
 The public documentation at https://tornsy.com/api documents:
 - Historical endpoint: `GET https://tornsy.com/api/:stock`
-- `interval=w1` for weekly OHLC candles
+- `interval=d1` for daily OHLC candles and `interval=w1` for weekly OHLC candles
 - `from` inclusive and `to` exclusive Unix timestamps
-- `limit` from 1 to 2,000 rows (default 1,000)
+- `limit` from 1 to 2,000 rows
 - Candle arrays: timestamp, open, high, low, close, total shares
 - No API key required
 
-Five years of weekly data is approximately 261 rows per stock, within the documented per-request limit. This does not guarantee that five years exist for every symbol. The importer records the actual earliest/latest timestamps and marks coverage as complete only if it reaches the requested start boundary; otherwise it is partial.
+The daily importer requests ten years for all 35 stocks in five-year windows and recursively splits any response that reaches the 2,000-row cap. The provider may not retain the full requested ten years for every stock. Actual earliest/latest coverage is recorded per stock; incomplete source coverage is marked partial. Missing dates are never filled, interpolated or fabricated.
 
-## Important metric limitation
+## Weekly source limitation
 
-Tornsy weekly OHLC candles do not contain the minute observations used to calculate true intraweek realized volatility or an arithmetic average of every minute price. The current importer stores the candle close as weekly close and computes the average of available candle closes in that week (normally one). It deliberately leaves volatility unknown when there are insufficient weekly return observations. Do not interpret this as minute-level volatility.
+Tornsy weekly OHLC candles do not contain the minute observations used to calculate true intraweek realized volatility or an arithmetic average of every minute price. The weekly importer stores the candle close as weekly close and computes the average of available candle closes in that week (normally one). It deliberately leaves volatility unknown when there are insufficient weekly return observations.
 
-## Run
+## Daily storage
 
-Manual GitHub Actions workflow: **Long-term weekly stock history**. Default request is five years. The workflow uses the GitHub Actions secret `LONG_TERM_DATABASE_URL`.
+Daily candles are stored separately in `long_term.daily_prices`, keyed by `(stock_id, trade_date)`. The existing `long_term.weekly_prices` table and weekly ML pipeline remain unchanged. Coverage and errors are tracked in `long_term.daily_backfill_state`.
 
-The weekly job refreshes the requested five-year window each Monday, updating the current partial week and idempotently upserting prior weeks.
+The daily importer uses the dedicated long-term database secret `LONG_TERM_DATABASE_URL`. It does not write to short-term stock shards or the main application database.
