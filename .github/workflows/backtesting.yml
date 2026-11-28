@@ -37,11 +37,10 @@ jobs:
           LONG_TERM_DATABASE_URL: ${{ secrets.LONG_TERM_DATABASE_URL }}
         run: python -m long_term.backtest
 
-  # Retrigger only after the workload succeeds. Four chained waits provide
-  # a 24-hour interval while keeping each hosted job below six hours.
+  # Run the 24-hour relay in parallel with the backtest so its timer starts
+  # when the workflow starts, not when backtesting finishes.
   wait_1:
-    needs: backtest
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -50,7 +49,7 @@ jobs:
 
   wait_2:
     needs: wait_1
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -59,7 +58,7 @@ jobs:
 
   wait_3:
     needs: wait_2
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -68,7 +67,7 @@ jobs:
 
   wait_4:
     needs: wait_3
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -77,7 +76,7 @@ jobs:
 
   retrigger:
     needs: wait_4
-    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main' && success()
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
