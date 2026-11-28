@@ -1,0 +1,59 @@
+name: Master long-term ML stop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: long-term-master-stop
+  cancel-in-progress: false
+
+jobs:
+  stop:
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Repeatedly cancel all other active long-term workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          cancelled=0
+          failed=0
+          seen=" "
+
+          # Sweep repeatedly to catch retriggers dispatched during cancellation.
+          for round in {1..12}; do
+            echo "Shutdown sweep ${round}/12"
+            for status in in_progress queued waiting requested pending; do
+              endpoint="repos/${REPOSITORY}/actions/runs?status=${status}&per_page=100"
+              run_ids="$(gh api --paginate --jq '.workflow_runs[].id' "${endpoint}" 2>/dev/null || true)"
+              while IFS= read -r run_id; do
+                [[ -z "${run_id}" || "${run_id}" == "${CURRENT_RUN_ID}" ]] && continue
+                [[ "${seen}" == *" ${run_id} "* ]] && continue
+                seen="${seen}${run_id} "
+                echo "Cancelling ${run_id} (${status})"
+                if gh api --method POST "repos/${REPOSITORY}/actions/runs/${run_id}/cancel" >/dev/null 2>&1; then
+                  ((cancelled+=1))
+                else
+                  ((failed+=1))
+                fi
+              done <<< "${run_ids}"
+            done
+            sleep 5
+          done
+
+          {
+            echo "## Long-term workflow shutdown"
+            echo "- Accepted cancellation requests: ${cancelled}"
+            echo "- Requests not accepted: ${failed}"
+            echo "- Shutdown sweeps: 12 (approximately 60 seconds)"
+            echo "- This stop workflow was excluded."
+          } >> "$GITHUB_STEP_SUMMARY"
