@@ -68,7 +68,7 @@ def run():
                     "baseline": "zero log-return / last observed close carried forward",
                     "promotion_rule": "at least 5% holdout MAE improvement over flat-price baseline; minimum three untouched holdout folds",
                     "weekly_horizon_mapping": "ceil(requested_days / 7); targets are observed weekly closes",
-                    "candidate_models": ["ridge", "elastic_net", "random_forest", "extra_trees", "hist_gradient_boosting", "ensemble"],
+                    "candidate_models": ["ridge", "elastic_net", "random_forest", "extra_trees", "hist_gradient_boosting", "ensemble", "ridge_elastic_blend"],
                     "evaluation_scope": "prediction accuracy only; no fees, slippage, net-profit gates, portfolio simulation, or trade execution",
                     "calibration_scope": "matured backend forecast outcomes only; no browser model export or browser inference",
                     "calibration_results": calibration_results,
