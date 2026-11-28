@@ -56,6 +56,8 @@ def ensure_algorithm_registry(cur) -> None:
         add constraint stock_algorithm_registry_algorithm_id_check
         check (algorithm_id between 1 and 7)
     """)
+    # The original table-level CHECK received this PostgreSQL default name.
+    cur.execute("alter table long_term.stock_algorithm_registry drop constraint if exists stock_algorithm_registry_check")
     cur.execute("alter table long_term.stock_algorithm_registry drop constraint if exists stock_algorithm_registry_model_family_check")
     cur.execute("""
         alter table long_term.stock_algorithm_registry
