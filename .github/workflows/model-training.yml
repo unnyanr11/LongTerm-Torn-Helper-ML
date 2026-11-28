@@ -1,0 +1,37 @@
+name: Long-term model training
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 0 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long-term-model-training
+  cancel-in-progress: false
+
+jobs:
+  train:
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile and test
+        run: |
+          python -m compileall -q long_term tests
+          python -m unittest discover -s tests -v
+      - name: Train candidates and publish validated stock-specific winners
+        env:
+          LONG_TERM_DATABASE_URL: ${{ secrets.LONG_TERM_DATABASE_URL }}
+          LONG_MIN_EXPECTED_NET_RETURN: ${{ vars.LONG_MIN_EXPECTED_NET_RETURN || '0.002' }}
+          LONG_ROUND_TRIP_COST: ${{ vars.LONG_ROUND_TRIP_COST || '0.002' }}
+        run: python -m long_term.train_models
