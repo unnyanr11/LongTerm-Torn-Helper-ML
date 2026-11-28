@@ -8,6 +8,7 @@ ALGORITHM_REGISTRY = {
     4: "extra_trees",
     5: "hist_gradient_boosting",
     6: "ensemble",
+    7: "ridge_elastic_blend",
 }
 FAMILY_TO_ALGORITHM_ID = {family: algorithm_id
                           for algorithm_id, family in ALGORITHM_REGISTRY.items()}
@@ -34,7 +35,7 @@ def ensure_algorithm_registry(cur) -> None:
             stock_id integer not null,
             analysis_range_days integer not null check (analysis_range_days > 0),
             horizon_days integer not null check (horizon_days > 0),
-            algorithm_id integer not null check (algorithm_id between 1 and 6),
+            algorithm_id integer not null check (algorithm_id between 1 and 7),
             model_family text not null,
             version integer not null default 1 check (version > 0),
             data_through date,
@@ -44,9 +45,25 @@ def ensure_algorithm_registry(cur) -> None:
             primary key (stock_id, analysis_range_days, horizon_days),
             check (model_family in (
                 'ridge','elastic_net','random_forest','extra_trees',
-                'hist_gradient_boosting','ensemble'
+                'hist_gradient_boosting','ensemble','ridge_elastic_blend'
             ))
         )
+    """)
+    # Upgrade existing installations as well as fresh tables to algorithm 7.
+    cur.execute("alter table long_term.stock_algorithm_registry drop constraint if exists stock_algorithm_registry_algorithm_id_check")
+    cur.execute("""
+        alter table long_term.stock_algorithm_registry
+        add constraint stock_algorithm_registry_algorithm_id_check
+        check (algorithm_id between 1 and 7)
+    """)
+    cur.execute("alter table long_term.stock_algorithm_registry drop constraint if exists stock_algorithm_registry_model_family_check")
+    cur.execute("""
+        alter table long_term.stock_algorithm_registry
+        add constraint stock_algorithm_registry_model_family_check
+        check (model_family in (
+            'ridge','elastic_net','random_forest','extra_trees',
+            'hist_gradient_boosting','ensemble','ridge_elastic_blend'
+        ))
     """)
     cur.execute("alter table long_term.stock_algorithm_registry enable row level security")
     cur.execute("revoke all on table long_term.stock_algorithm_registry from public, anon, authenticated")
