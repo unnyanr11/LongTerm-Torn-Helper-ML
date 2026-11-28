@@ -1,0 +1,47 @@
+name: Master long-term ML start
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: long-term-master-start
+  cancel-in-progress: false
+
+jobs:
+  start:
+    if: github.repository == 'unnyanr11/LongTerm-Torn-Helper-ML' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dispatch all four long-term ML workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflows=(backtesting.yml daily-predictions.yml model-training.yml model-calibration.yml)
+          for workflow in "${workflows[@]}"; do
+            echo "Dispatching ${workflow}"
+            response_file="$(mktemp)"
+            code="$(curl --silent --show-error --output "$response_file" --write-out "%{http_code}" \
+              --connect-timeout 15 --max-time 30 --request POST \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github+json" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --header "Content-Type: application/json" \
+              --data '{"ref":"main"}' \
+              "https://api.github.com/repos/$REPOSITORY/actions/workflows/$workflow/dispatches")" || code="000"
+            if [[ "$code" != "204" ]]; then
+              echo "::error::Failed to dispatch $workflow (HTTP $code)"
+              cat "$response_file" || true
+              rm -f "$response_file"
+              exit 1
+            fi
+            rm -f "$response_file"
+            echo "Accepted: $workflow"
+          done
+          echo "All four long-term workflows were dispatched."
