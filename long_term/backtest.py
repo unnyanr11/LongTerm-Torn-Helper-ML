@@ -3,6 +3,7 @@ import json
 from datetime import timedelta
 
 from .db import connect
+from .dip_replay import replay_daily_dips
 from .ml_forecaster import evaluate_ml_horizon, MIN_FEATURE_HISTORY
 from .calibration import calibrate_matured_forecasts
 from .predict_daily import ANALYSIS_RANGES, FORECAST_HORIZONS
@@ -60,6 +61,18 @@ def run():
                         )
                     results[range_name] = range_result
 
+                cur.execute("select to_regclass('long_term.daily_prices')")
+                daily_replay = {"status": "daily_history_unavailable"}
+                if cur.fetchone()[0]:
+                    cur.execute("""select trade_date, close_price from long_term.daily_prices
+                                   where stock_id=%s and is_complete=true and close_price>0
+                                   order by trade_date""", (stock_id,))
+                    daily = cur.fetchall()
+                    daily_replay = {
+                        "fixed": replay_daily_dips(daily),
+                        "volatility_scaled": replay_daily_dips(daily, adaptive=True),
+                        "volatility_and_trend": replay_daily_dips(daily, adaptive=True, trend=True),
+                    }
                 status = "research"
                 metrics = {
                     "kind": "rolling_origin_backtest",
@@ -72,6 +85,7 @@ def run():
                     "evaluation_scope": "prediction accuracy only; no fees, slippage, net-profit gates, portfolio simulation, or trade execution",
                     "calibration_scope": "matured backend forecast outcomes only; no browser model export or browser inference",
                     "calibration_results": calibration_results,
+                    "daily_dip_replay": daily_replay,
                     "any_pair_validated": any_validated,
                     "analysis_ranges": results,
                 }
