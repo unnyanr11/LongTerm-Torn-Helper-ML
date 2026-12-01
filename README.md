@@ -1,6 +1,6 @@
 # Long-term Torn stock ML
 
-Dedicated backend repository for long-horizon stock history, weekly aggregation,
+Dedicated backend repository for long-horizon stock history, daily and weekly history,
 multi-model forecasting and rolling-origin backtesting. It is intentionally
 separate from the minute-based worker in
 [Torn-Helper-ML](https://github.com/unnyanr11/Torn-Helper-ML).
@@ -52,6 +52,8 @@ The importer obtains weekly candles from Tornsy's weekly endpoint, validates OHL
 
 ## Long-term prediction configuration
 
+Prediction, rolling-origin backtests and calibration use completed UTC closes from `long_term.daily_prices`. The weekly importer continues to serve historical weekly views.
+
 The daily prediction worker evaluates 13 lookback windows independently:
 
 | Window | Days used |
@@ -70,9 +72,9 @@ The daily prediction worker evaluates 13 lookback windows independently:
 | 4 years | 1,461 |
 | 5 years | 1,826 |
 
-Each eligible window is evaluated against seven requested horizons: 7, 15, 30, 60, 90, 180 and 365 days. This is up to 91 configurations per stock (3,185 across 35 stocks). Requested horizons are aligned to weekly observations using `ceil(days / 7)`; for example, 60 days maps to nine weekly steps. These are weekly-close projections, not daily price paths.
+Each eligible window is evaluated against seven requested horizons: 7, 15, 30, 60, 90, 180 and 365 days. This is up to 91 configurations per stock (3,185 across 35 stocks). Each horizon targets an exact calendar date. A 60-day forecast targets the close 60 calendar days after the origin. Missing target closes are skipped during validation.
 
-A window needs at least 26 complete weekly observations before the prediction worker considers it. The feature engine also requires sufficient lag/rolling history and supervised examples. Combinations that cannot support chronological validation and at least three non-overlapping holdout folds do not receive fabricated predictions. Five years of weekly history cannot necessarily support multiple independent one-year holdout folds after feature warm-up and horizon purging.
+A window needs at least 26 complete daily observations before the prediction worker considers it. The feature engine also requires sufficient lag/rolling history and supervised examples. Combinations that cannot support chronological validation and at least three non-overlapping holdout folds do not receive fabricated predictions. Five years of daily history cannot necessarily support multiple independent one-year holdout folds after feature warm-up and horizon purging.
 
 ## Trading thresholds and costs
 
@@ -85,11 +87,11 @@ The same values are used by validation/backtesting and the daily signal gate. Th
 
 ## Multi-model forecasting engine
 
-The daily worker uses the feature-based model competition in `long_term/ml_forecaster.py`. Candidate estimators are Ridge regression, Random Forest, Extra Trees and Histogram Gradient Boosting. Features are calculated only from weekly observations available at the forecast origin: lagged log returns (1, 2, 3, 4, 8, 13 and 26 weeks), rolling return statistics, recent trend slope and distance from rolling price means.
+The daily worker uses the feature-based model competition in `long_term/ml_forecaster.py`. Candidate estimators are Ridge regression, Random Forest, Extra Trees and Histogram Gradient Boosting. Features are calculated only from daily observations available at the forecast origin: lagged log returns (1, 2, 3, 4, 8, 13 and 26 days), rolling return statistics, recent trend slope and distance from rolling price means.
 
 For each stock/lookback/horizon:
 
-1. Construct supervised samples using the requested weekly-aligned future log return.
+1. Construct supervised samples using the requested future log return.
 2. Keep samples chronological; do not shuffle time-series rows.
 3. Evaluate candidates on a strictly later chronological validation segment using prediction error only.
 4. Rank candidates by validation MAE, then RMSE, then directional accuracy. No trading simulation or profitability criteria participate in model selection.
@@ -102,7 +104,7 @@ A combination is marked `validated` only when holdout MAE improves on the flat-p
 
 The daily prediction worker can also refresh matured-outcome calibration automatically, separately
 for each stock, analysis lookback and forecast horizon. It joins forecasts to
-their completed target-week close; incomplete weeks and forecasts whose target
+their completed target-date close; incomplete days and forecasts whose target
 has not matured are never used. Calibration fits an affine correction to the
 predicted log return (scale and bias) on the older 70% of matured observations,
 then evaluates it on the later chronological holdout.
@@ -129,7 +131,7 @@ grant access only through the existing server-side database connection.
 
 `.github/workflows/daily-predictions.yml` is started manually and then maintains an approximately daily cycle using four chained waits of 5 hours 59 minutes 30 seconds before dispatching the next run. GitHub's six-hour job limit, queueing and dispatch latency make this best-effort rather than an exact 24-hour schedule. Each cycle runs the Python unit tests and generates forecasts that are due (a stock is normally eligible for a new model run every 24 hours). Start it from the Actions tab on `main` after configuring the secret.
 
-`.github/workflows/backtesting.yml` runs all stocks, lookback windows and horizons, then re-dispatches another backtest after a two-hour timer. It is a backend research and calibration workflow, not a browser inference path. It stores rolling-origin accuracy metrics in `long_term.model_runs` and recalibrates each stock/lookback/horizon from matured actual target-week closes. Calibration deduplicates repeated daily forecasts for the same target week, fits on older observations, validates on a later holdout, and activates a new version only when holdout MAE improves by at least 2%.
+`.github/workflows/backtesting.yml` runs all stocks, lookback windows and horizons, then re-dispatches another backtest after a two-hour timer. It is a backend research and calibration workflow, not a browser inference path. It stores rolling-origin accuracy metrics in `long_term.model_runs` and recalibrates each stock/lookback/horizon from matured actual target-date closes. Calibration deduplicates repeated daily forecasts for the same target date, fits on older observations, validates on a later holdout, and activates a new version only when holdout MAE improves by at least 2%.
 
 ## Local development and tests
 
@@ -154,7 +156,7 @@ The commands require `LONG_TERM_DATABASE_URL`. Do not paste credentials into sou
 
 - Forecasts are estimates, not financial advice or a guarantee of returns.
 - Signals remain `wait`; no automated trades are placed.
-- Validation is historical and may be unavailable for longer horizons due to limited independent weekly folds.
+- Validation is historical and may be unavailable for longer horizons due to limited independent daily forecast folds.
 - Do not use future observations in feature construction, scaling, model selection or calibration.
 - Preserve the exact data cutoff, model version and validation status for every forecast.
 - Keep the weekly database isolated from short-term shards and the main app; do not weaken private-schema grants or RLS to simplify integration.

@@ -31,12 +31,26 @@ MAX_ACCEPTABLE_DRAWDOWN = 0.20
 MIN_ACCEPTABLE_PROFIT_FACTOR = 1.0
 
 
+def daily_close_series(rows):
+    """Use calendar-day indices, leaving missing closes as NaN."""
+    if not rows:
+        return []
+    first, last = rows[0][0], rows[-1][0]
+    values = np.full((last - first).days + 1, np.nan)
+    for day, price in rows:
+        values[(day - first).days] = float(price)
+    return values
+
+
 def _features(prices, index):
-    p = np.asarray(prices, dtype=float)
-    if index < MIN_FEATURE_HISTORY or np.any(p[:index + 1] <= 0):
-        raise ValueError("Insufficient or invalid history for features")
+    if index < MIN_FEATURE_HISTORY:
+        raise ValueError("Insufficient history for features")
+    p = np.asarray(prices[index - MIN_FEATURE_HISTORY:index + 1], dtype=float)
+    if np.any(~np.isfinite(p)) or np.any(p <= 0):
+        raise ValueError("Invalid or missing observations in feature window")
+    index = len(p) - 1
     logp = np.log(p)
-    log_returns = np.diff(logp[:index + 1])
+    log_returns = np.diff(logp)
     out = []
     for lag in FEATURE_LAGS:
         out.append(float(logp[index] - logp[index - lag]))
@@ -61,13 +75,15 @@ def _features(prices, index):
     return np.asarray(out, dtype=float)
 
 
-def build_supervised(prices, horizon_days):
+def build_supervised(prices, horizon_days, *, daily=False):
     values = np.asarray(prices, dtype=float)
-    if np.any(~np.isfinite(values)) or np.any(values <= 0):
+    if (not daily and np.any(~np.isfinite(values))) or np.any(values <= 0):
         raise ValueError("Prices must be finite and positive")
-    step = max(1, math.ceil(horizon_days / 7))
+    step = max(1, int(horizon_days) if daily else math.ceil(horizon_days / 7))
     features, targets, origins, target_indices = [], [], [], []
     for origin in range(MIN_FEATURE_HISTORY, len(values) - step):
+        if not np.isfinite(values[origin + step]):
+            continue
         try:
             row = _features(values, origin)
         except ValueError:
@@ -193,10 +209,10 @@ def _select_model(X_train, y_train, X_valid, y_valid):
                     "ranking_method": "validation MAE, then RMSE, then directional accuracy",
                     "candidates": results}
 
-def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None):
+def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None, daily=False):
     """Select on an earlier chronological segment; report only later holdout folds."""
     values = np.asarray(prices, dtype=float)
-    X, y, origins, target_indices = build_supervised(values, horizon_days)
+    X, y, origins, target_indices = build_supervised(values, horizon_days, daily=daily)
     if len(y) < MIN_SUPERVISED_ROWS + MIN_VALIDATION_ROWS + MIN_TEST_FOLDS:
         return {
             "status": "insufficient_ml_history",
@@ -208,7 +224,7 @@ def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None):
     # Reserve an earlier training period, one horizon-sized validation period,
     # and a later untouched test period. Long horizons may correctly be untestable
     # with only five years of weekly history.
-    step = max(1, math.ceil(horizon_days / 7))
+    step = max(1, int(horizon_days) if daily else math.ceil(horizon_days / 7))
     train_cut = max(int(len(values) * 0.40), MIN_FEATURE_HISTORY + MIN_SUPERVISED_ROWS + step)
     validation_cut = train_cut + step + max(step * MIN_VALIDATION_TRADES, MIN_VALIDATION_ROWS)
     train_mask = target_indices <= train_cut
@@ -310,14 +326,17 @@ def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         latest_model.fit(X[final_train_idx], y[final_train_idx])
-    latest_features = _features(values, len(values) - 1).reshape(1, -1)
+    try:
+        latest_features = _features(values, len(values) - 1).reshape(1, -1)
+    except ValueError:
+        return {"status": "insufficient_latest_history", "horizon_days": int(horizon_days)}
     latest_log_return = float(latest_model.predict(latest_features)[0])
     forecast_price = float(values[-1] * np.exp(np.clip(latest_log_return, -2.0, 2.0)))
     status = "validated" if metrics["mae_improvement_vs_flat_price"] >= 0.05 else "rejected"
     return {
         "status": status,
         "horizon_days": int(horizon_days),
-        "effective_horizon_weeks": max(1, math.ceil(horizon_days / 7)),
+        ("effective_horizon_days" if daily else "effective_horizon_weeks"): step,
         "selected_model": latest_selected_model,
         "selected_algorithm_id": algorithm_id_for_family(latest_selected_model),
         "algorithm_selection_source": selection_source,

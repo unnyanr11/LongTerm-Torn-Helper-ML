@@ -75,7 +75,7 @@ def load_active_algorithms(cur, stock_id: int) -> dict[tuple[int, int], dict]:
     cur.execute("""
         select analysis_range_days, horizon_days, algorithm_id, model_family, version
         from long_term.stock_algorithm_registry
-        where stock_id = %s
+        where stock_id = %s and metrics->>'price_cadence' = 'daily'
     """, (stock_id,))
     return {
         (int(row[0]), int(row[1])): {

@@ -1,6 +1,5 @@
 import unittest
 from long_term.predict_daily import ANALYSIS_RANGES, FORECAST_HORIZONS, MIN_TRAIN_POINTS, _fit_predict
-from long_term.evaluation import horizon_weeks
 
 
 class PredictionConfigurationTests(unittest.TestCase):
@@ -16,10 +15,9 @@ class PredictionConfigurationTests(unittest.TestCase):
             "3_months": 90, "6_months": 180, "1_year": 365,
         })
 
-    def test_weekly_projection_rounds_to_weekly_observation(self):
+    def test_daily_projection_uses_exact_horizon(self):
         prices = [100.0 * (1.01 ** i) for i in range(MIN_TRAIN_POINTS)]
-        self.assertGreater(_fit_predict(prices, 15), prices[-1])
-        self.assertEqual(horizon_weeks(15), 3)
+        self.assertAlmostEqual(_fit_predict(prices, 15), prices[-1] * 1.01**15)
 
     def test_insufficient_training_is_rejected(self):
         with self.assertRaises(ValueError):

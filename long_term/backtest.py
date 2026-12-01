@@ -4,14 +4,14 @@ from datetime import timedelta
 
 from .db import connect
 from .dip_replay import replay_daily_dips
-from .ml_forecaster import evaluate_ml_horizon, MIN_FEATURE_HISTORY
+from .ml_forecaster import daily_close_series, evaluate_ml_horizon, MIN_FEATURE_HISTORY
 from .calibration import calibrate_matured_forecasts
 from .predict_daily import ANALYSIS_RANGES, FORECAST_HORIZONS
 from .stock_universe import STOCKS
 from .algorithm_registry import ensure_algorithm_registry, publish_algorithm
 
-MODEL_NAME = "multi_model_ml_walk_forward"
-MODEL_VERSION = "3.0.0"
+MODEL_NAME = "multi_model_daily_ml_walk_forward"
+MODEL_VERSION = "4.0.0"
 
 
 def run():
@@ -21,19 +21,19 @@ def run():
             ensure_algorithm_registry(cur)
         for stock_id, symbol in STOCKS.items():
             with conn.cursor() as cur:
-                cur.execute("select pg_try_advisory_xact_lock(%s)", (920000 + stock_id,))
+                cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
                 if not cur.fetchone()[0]:
                     skipped += 1
                     continue
                 cur.execute(
-                    """select week_start, close_price from long_term.weekly_prices
+                    """select trade_date, close_price from long_term.daily_prices
                        where stock_id=%s and is_complete=true and close_price>0
-                       order by week_start""",
+                       order by trade_date""",
                     (stock_id,),
                 )
                 rows = cur.fetchall()
                 if len(rows) < MIN_FEATURE_HISTORY + 25:
-                    print(f"{symbol}: insufficient weekly history ({len(rows)})")
+                    print(f"{symbol}: insufficient daily history ({len(rows)})")
                     skipped += 1
                     continue
                 origin = rows[-1][0]
@@ -43,11 +43,11 @@ def run():
                 for range_name, range_days in ANALYSIS_RANGES:
                     range_start = origin - timedelta(days=range_days)
                     selected_rows = [(week, price) for week, price in rows if week >= range_start and week <= origin]
-                    selected = [price for _week, price in selected_rows]
-                    range_result = {"analysis_range_days": range_days, "observations": len(selected),
+                    selected = daily_close_series(selected_rows)
+                    range_result = {"analysis_range_days": range_days, "observations": len(selected_rows),
                                     "horizons": {}}
                     for horizon_name, horizon_days in FORECAST_HORIZONS:
-                        evaluation = evaluate_ml_horizon(selected, horizon_days)
+                        evaluation = evaluate_ml_horizon(selected, horizon_days, daily=True)
                         range_result["horizons"][horizon_name] = evaluation
                         any_validated = any_validated or evaluation.get("status") == "validated"
 
@@ -61,18 +61,11 @@ def run():
                         )
                     results[range_name] = range_result
 
-                cur.execute("select to_regclass('long_term.daily_prices')")
-                daily_replay = {"status": "daily_history_unavailable"}
-                if cur.fetchone()[0]:
-                    cur.execute("""select trade_date, close_price from long_term.daily_prices
-                                   where stock_id=%s and is_complete=true and close_price>0
-                                   order by trade_date""", (stock_id,))
-                    daily = cur.fetchall()
-                    daily_replay = {
-                        "fixed": replay_daily_dips(daily),
-                        "volatility_scaled": replay_daily_dips(daily, adaptive=True),
-                        "volatility_and_trend": replay_daily_dips(daily, adaptive=True, trend=True),
-                    }
+                daily_replay = {
+                    "fixed": replay_daily_dips(rows),
+                    "volatility_scaled": replay_daily_dips(rows, adaptive=True),
+                    "volatility_and_trend": replay_daily_dips(rows, adaptive=True, trend=True),
+                }
                 status = "research"
                 metrics = {
                     "kind": "rolling_origin_backtest",
@@ -80,7 +73,7 @@ def run():
                     "method": "walk-forward prediction-versus-actual-price evaluation; chronological model selection; untouched holdout folds",
                     "baseline": "zero log-return / last observed close carried forward",
                     "promotion_rule": "at least 5% holdout MAE improvement over flat-price baseline; minimum three untouched holdout folds",
-                    "weekly_horizon_mapping": "ceil(requested_days / 7); targets are observed weekly closes",
+                    "daily_horizon_mapping": "requested calendar days; targets are observed daily closes",
                     "candidate_models": ["ridge", "elastic_net", "random_forest", "extra_trees", "hist_gradient_boosting", "ensemble", "ridge_elastic_blend"],
                     "evaluation_scope": "prediction accuracy only; no fees, slippage, net-profit gates, portfolio simulation, or trade execution",
                     "calibration_scope": "matured backend forecast outcomes only; no browser model export or browser inference",
@@ -117,6 +110,7 @@ def run():
                             data_through=origin,
                             source_model_run_id=run_id,
                             metrics={
+                                "price_cadence": "daily",
                                 "holdout": evaluation.get("holdout", {}),
                                 "holdout_folds": evaluation.get("holdout_folds", 0),
                                 "validation_rows": evaluation.get("validation_rows", 0),
@@ -136,7 +130,7 @@ def run():
                     (json.dumps(metrics), run_id),
                 )
                 processed += 1
-                print(f"{symbol}: {status}; {len(rows)} complete weeks")
+                print(f"{symbol}: {status}; {len(rows)} complete days")
         conn.commit()
     print(f"Backtest complete: processed={processed}, skipped={skipped}")
 

@@ -1,4 +1,4 @@
-"""Matured-outcome calibration for long-term weekly forecasts.
+"""Matured-outcome calibration for long-term daily forecasts.
 
 Calibration is isolated by stock, lookback and horizon. Candidates are fitted on
 older matured forecasts and accepted only when they improve on a later holdout.
@@ -56,10 +56,12 @@ def calibrate_matured_forecasts(cur, stock_id, analysis_range_days, horizon_days
                   f.origin_week, f.origin_price,
                   coalesce((f.validation->'calibration'->>'raw_predicted_price')::double precision,\n                           f.predicted_price), w.close_price
            from long_term.forecasts f
-           join long_term.weekly_prices w
-             on w.stock_id = f.stock_id and w.week_start = f.target_week
+           join long_term.daily_prices w
+             on w.stock_id = f.stock_id and w.trade_date = (f.target_week at time zone 'UTC')::date
            where f.stock_id = %s and f.analysis_range_days = %s
              and f.horizon_days = %s and w.is_complete = true
+             and f.validation->>'price_cadence' = 'daily'
+             and f.issued_at < (f.target_week + interval '24 hours')
              and f.origin_price > 0 and f.predicted_price > 0
              and w.close_price > 0
            order by f.target_week, f.origin_week desc, f.issued_at desc, f.forecast_id desc""",
@@ -73,7 +75,7 @@ def calibrate_matured_forecasts(cur, stock_id, analysis_range_days, horizon_days
     cur.execute(
         """select sample_count from long_term.forecast_calibrations
            where stock_id=%s and analysis_range_days=%s and horizon_days=%s
-             and status='active' order by version desc limit 1""",
+             and status='active' and metrics->>'price_cadence' = 'daily' order by version desc limit 1""",
         (stock_id, analysis_range_days, horizon_days),
     )
     active_row = cur.fetchone()
@@ -107,7 +109,7 @@ def calibrate_matured_forecasts(cur, stock_id, analysis_range_days, horizon_days
          candidate["scale"], candidate["bias"], candidate["samples"],
          candidate["training_samples"], candidate["holdout_samples"],
          candidate["raw_holdout_mae"], candidate["calibrated_holdout_mae"],
-         candidate["holdout_mae_improvement"], json.dumps(candidate)),
+         candidate["holdout_mae_improvement"], json.dumps({**candidate, 'price_cadence': 'daily'})),
     )
     candidate.update({"status": "activated", "version": version})
     return candidate
@@ -118,7 +120,7 @@ def get_active_calibration(cur, stock_id, analysis_range_days, horizon_days):
         """select version, scale, bias, sample_count, holdout_mae_improvement
            from long_term.forecast_calibrations
            where stock_id=%s and analysis_range_days=%s and horizon_days=%s
-             and status='active'
+             and status='active' and metrics->>'price_cadence' = 'daily'
            order by version desc limit 1""",
         (stock_id, analysis_range_days, horizon_days),
     )

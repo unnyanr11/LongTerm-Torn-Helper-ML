@@ -113,8 +113,9 @@ def build_portfolio_research(
     risk_aversion=4.0,
     max_weight=0.15,
     minimum_common_weeks=13,
+    daily=False,
 ):
-    """Build a portfolio from validated forecasts and aligned weekly closes.
+    """Build a portfolio from validated forecasts and aligned closes.
 
     forecasts: iterable of mappings with stock_id, origin_price, predicted_price,
     and validation (the stored forecast-validation JSON).
@@ -131,7 +132,7 @@ def build_portfolio_research(
                 continue
         horizon_validation = validation.get("horizon_validation", validation)
         trading = horizon_validation.get("holdout_trading", {})
-        if horizon_validation.get("status") != "validated" or trading.get("eligible") is not True:
+        if horizon_validation.get("status") != "validated" or (not daily and trading.get("eligible") is not True):
             continue
         try:
             stock_id = int(row["stock_id"])
@@ -167,7 +168,7 @@ def build_portfolio_research(
             "status": "insufficient_common_history",
             "allocations": {},
             "eligible_assets": len(stock_ids),
-            "common_weeks": len(common_weeks),
+            ("common_days" if daily else "common_weeks"): len(common_weeks),
             "minimum_common_weeks": minimum_common_weeks,
         }
 
@@ -176,6 +177,12 @@ def build_portfolio_research(
         dtype=float,
     )
     weekly_returns = np.diff(np.log(price_matrix), axis=1)
+    if daily:
+        consecutive = [(right - left).days == 1 for left, right in zip(common_weeks, common_weeks[1:])]
+        weekly_returns = weekly_returns[:, consecutive]
+        if weekly_returns.shape[1] < minimum_common_weeks - 1:
+            return {"status": "insufficient_common_history", "allocations": {},
+                    "eligible_assets": len(stock_ids), "common_days": len(common_weeks)}
     covariance = np.atleast_2d(np.cov(weekly_returns, rowvar=True, ddof=1))
     if len(stock_ids) == 1:
         covariance = np.asarray([[float(np.var(weekly_returns[0], ddof=1))]])
@@ -188,9 +195,9 @@ def build_portfolio_research(
     )
     result.update({
         "status": "optimized",
-        "horizon_weeks": int(horizon_weeks),
+        ("horizon_days" if daily else "horizon_weeks"): int(horizon_weeks),
         "eligible_assets": len(stock_ids),
-        "common_weeks": len(common_weeks),
+        ("common_days" if daily else "common_weeks"): len(common_weeks),
         "allocations": {
             str(stock_id): float(weight)
             for stock_id, weight in zip(stock_ids, result["weights"])

@@ -1,6 +1,6 @@
 """Daily multi-window, multi-horizon long-term stock forecasts.
 
-Uses weekly closes and a transparent log-linear trend baseline. Every
+Uses completed UTC daily closes. Every
 lookback/horizon combination is evaluated independently. Sparse windows are
 recorded as insufficient rather than padded or fabricated.
 """
@@ -13,19 +13,18 @@ import numpy as np
 from .db import connect
 from .calibration import (apply_calibration, calibrate_matured_forecasts,
                           get_active_calibration)
-from .evaluation import horizon_weeks
-from .ml_forecaster import (evaluate_ml_horizon, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
+from .ml_forecaster import (evaluate_ml_horizon, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
 from .portfolio import build_portfolio_research
 from .stock_universe import STOCKS
 from .algorithm_registry import ensure_algorithm_registry, load_active_algorithms
 
-MODEL_NAME = "multi_model_ml_forecast"
-MODEL_VERSION = "5.1.0"
+MODEL_NAME = "multi_model_daily_ml_forecast"
+MODEL_VERSION = "6.0.0"
 DUE_HOURS = 24
 MIN_TRAIN_POINTS = 26
 MIN_VALIDATION_POINTS = 3
 
-# Approximate calendar-month lengths in days; weekly data remains the source.
+# Approximate calendar-month lengths in days.
 ANALYSIS_RANGES = (
     ("1_month", 30),
     ("2_months", 60),
@@ -59,8 +58,7 @@ def _fit_predict(prices, horizon_days):
         raise ValueError("Insufficient or invalid prices for trend fit")
     x = np.arange(len(values), dtype=float)
     slope, intercept = np.polyfit(x, np.log(values), 1)
-    weeks_forward = horizon_weeks(horizon_days)
-    prediction = math.exp(intercept + slope * (len(values) - 1 + weeks_forward))
+    prediction = math.exp(intercept + slope * (len(values) - 1 + horizon_days))
     return max(prediction, 0.000001)
 
 
@@ -101,7 +99,6 @@ def _write_portfolio_allocations(conn, now):
     A missing additive migration is non-fatal to ordinary stock predictions;
     the savepoint keeps the surrounding prediction transaction usable.
     """
-    from .evaluation import horizon_weeks
 
     with conn.cursor() as cur:
         cur.execute("SAVEPOINT portfolio_research")
@@ -113,6 +110,7 @@ def _write_portfolio_allocations(conn, now):
                               f.validation, f.origin_week
                        from long_term.forecasts f
                        where f.analysis_range_days = 365
+                         and f.validation->>'price_cadence' = 'daily'
                          and f.horizon_days = %s
                          and f.issued_at >= now() - interval '2 days'
                        order by f.stock_id, f.issued_at desc, f.forecast_id desc""",
@@ -124,19 +122,19 @@ def _write_portfolio_allocations(conn, now):
                     continue
 
                 stock_ids = [int(row[0]) for row in forecasts]
-                snapshot_week = max(row[4] for row in forecasts)
+                snapshot_date = max(row[4] for row in forecasts)
                 cur.execute(
-                    """select stock_id, week_start, close_price
-                       from long_term.weekly_prices
+                    """select stock_id, trade_date, close_price
+                       from long_term.daily_prices
                        where stock_id = any(%s)
-                         and week_start >= %s - interval '730 days'
-                         and week_start <= %s
+                         and trade_date >= %s - interval '730 days'
+                         and trade_date <= %s
                          and is_complete = true
                          and close_price is not null and close_price > 0
-                       order by stock_id, week_start""",
-                    (stock_ids, snapshot_week, snapshot_week),
+                       order by stock_id, trade_date""",
+                    (stock_ids, snapshot_date, snapshot_date),
                 )
-                weekly_rows = cur.fetchall()
+                daily_rows = cur.fetchall()
                 forecast_inputs = [
                     {
                         "stock_id": row[0],
@@ -148,8 +146,9 @@ def _write_portfolio_allocations(conn, now):
                 ]
                 result = build_portfolio_research(
                     forecast_inputs,
-                    weekly_rows,
-                    horizon_weeks(horizon_days),
+                    daily_rows,
+                    horizon_days,
+                    daily=True,
                     round_trip_cost=ROUND_TRIP_COST,
                     minimum_net_return=MIN_EXPECTED_NET_RETURN,
                 )
@@ -170,7 +169,7 @@ def _write_portfolio_allocations(conn, now):
                          metrics=excluded.metrics,
                          created_at=now()""",
                     (
-                        snapshot_week, horizon_days, result["status"],
+                        snapshot_date, horizon_days, result["status"],
                         int(result.get("eligible_assets", 0)),
                         json.dumps(allocations), json.dumps(metrics),
                     ),
@@ -213,16 +212,16 @@ def run():
                     continue
 
                 cur.execute(
-                    """select week_start, close_price
-                       from long_term.weekly_prices
+                    """select trade_date, close_price
+                       from long_term.daily_prices
                        where stock_id = %s and is_complete = true
                          and close_price is not null and close_price > 0
-                       order by week_start""",
+                       order by trade_date""",
                     (stock_id,),
                 )
                 rows = cur.fetchall()
                 if len(rows) < MIN_TRAIN_POINTS:
-                    print(f"{symbol}: skipped; only {len(rows)} complete weekly observations")
+                    print(f"{symbol}: skipped; only {len(rows)} complete daily observations")
                     skipped += 1
                     continue
 
@@ -234,11 +233,11 @@ def run():
 
                 for range_name, range_days in ANALYSIS_RANGES:
                     selected = _range_rows(rows, origin_week, range_days)
-                    prices = [float(price) for _, price in selected]
+                    prices = daily_close_series(selected)
                     result = {
                         "analysis_range": range_name,
                         "analysis_range_days": range_days,
-                        "observations": len(prices),
+                        "observations": len(selected),
                         "first_observation": selected[0][0].isoformat() if selected else None,
                         "status": "insufficient_data",
                     }
@@ -249,7 +248,7 @@ def run():
                         for horizon_name, horizon_days in FORECAST_HORIZONS:
                             registry_entry = active_algorithms.get((range_days, horizon_days))
                             horizon_validation = evaluate_ml_horizon(
-                                prices, horizon_days,
+                                prices, horizon_days, daily=True,
                                 preferred_model=(registry_entry["model_family"] if registry_entry else None),
                             )
                             predicted = horizon_validation.get("latest_predicted_price")
@@ -269,7 +268,7 @@ def run():
                                 raw_predicted, origin_price, active_calibration
                             )
                             predicted_return = (predicted / origin_price - 1.0) * 100.0
-                            effective_days = horizon_weeks(horizon_days) * 7
+                            effective_days = horizon_days
                             target_date = origin_week + timedelta(days=effective_days)
                             signal = _forecast_signal(predicted, origin_price, horizon_validation)
                             forecast_validation = {
@@ -277,7 +276,8 @@ def run():
                                 "analysis_range_days": range_days,
                                 "forecast_horizon": horizon_name,
                                 "requested_horizon_days": horizon_days,
-                                "effective_weekly_horizon_days": effective_days,
+                                "effective_horizon_days": effective_days,
+                                "price_cadence": "daily",
                                 "horizon_validation": horizon_validation,
                                 "selected_model": horizon_validation.get("selected_model"),
                                 "selected_algorithm_id": horizon_validation.get("selected_algorithm_id"),
@@ -291,7 +291,7 @@ def run():
                                 },
                                 "observations": len(prices),
                                 "data_through": origin_week.isoformat(),
-                                "note": "Projection from weekly closes; target aligns to an observed weekly interval.",
+                                "note": "Projection from completed UTC daily closes.",
                             }
                             result.setdefault("forecasts", []).append(horizon_name)
                             pending_forecasts = result.setdefault("_pending", [])
@@ -315,7 +315,7 @@ def run():
                     "model_candidates": ["ridge", "random_forest", "extra_trees", "hist_gradient_boosting"],
                     "model_selection": "chronological validation followed by non-overlapping holdout evaluation",
                     "validation_rule": "horizon-specific non-overlapping walk-forward MAE must beat last-close baseline by at least 5%, with at least 3 folds",
-                    "weekly_horizon_mapping": "ceil(requested_days / 7) weekly observations",
+                    "daily_horizon_mapping": "requested calendar days from the origin close",
                 }
 
                 cur.execute(
@@ -357,7 +357,7 @@ def run():
                     for result in range_results.values()
                 )
                 print(
-                    f"{symbol}: {overall_status}; {len(rows)} total weeks; "
+                    f"{symbol}: {overall_status}; {len(rows)} complete days; "
                     f"{supported}/91 combinations generated"
                 )
 
