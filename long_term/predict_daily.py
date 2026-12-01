@@ -6,6 +6,7 @@ recorded as insufficient rather than padded or fabricated.
 """
 import json
 import math
+from time import monotonic, sleep
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import get_context
 from datetime import datetime, timedelta, timezone
@@ -366,6 +367,36 @@ def _save_stock_forecasts(cur, stock_id, fitted):
     return forecasts_written
 
 
+class _PublicationLockBusy(Exception):
+    pass
+
+
+def _publish_batch(fitted):
+    candidates = [(stock_id, result) for stock_id, result in sorted(fitted.items())
+                  if result is not None]
+    if not candidates:
+        return 0, 0
+    deadline = monotonic() + 30 * 60
+    while True:
+        try:
+            with connect() as conn, conn.transaction(), conn.cursor() as cur:
+                for stock_id, _ in candidates:
+                    cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
+                    if not cur.fetchone()[0]:
+                        raise _PublicationLockBusy(STOCKS[stock_id])
+                forecasts_written = sum(
+                    _save_stock_forecasts(cur, stock_id, result)
+                    for stock_id, result in candidates
+                )
+            return len(candidates), forecasts_written
+        except _PublicationLockBusy as exc:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{exc}: publication lock remained busy for 30 minutes") from exc
+            print(f"{exc}: waiting for the publication lock; fitted batch is retained", flush=True)
+            sleep(min(15, remaining))
+
+
 def run():
     now = datetime.now(timezone.utc)
     with connect() as conn:
@@ -382,20 +413,7 @@ def run():
         }
         fitted = {jobs[job]: job.result() for job in as_completed(jobs)}
 
-    processed = forecasts_written = 0
-    with connect() as conn, conn.transaction(), conn.cursor() as cur:
-        publish = []
-        for stock_id, result in sorted(fitted.items()):
-            if result is None:
-                continue
-            cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
-            if not cur.fetchone()[0]:
-                raise RuntimeError(f"{STOCKS[stock_id]} is locked by another worker; batch was not published")
-            publish.append((stock_id, result))
-
-        for stock_id, result in publish:
-            forecasts_written += _save_stock_forecasts(cur, stock_id, result)
-            processed += 1
+    processed, forecasts_written = _publish_batch(fitted)
 
     with connect() as conn:
         _write_portfolio_allocations(conn, now)

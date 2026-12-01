@@ -17,7 +17,7 @@ def run():
     with connect() as conn:
         ensure_algorithm_registry(conn)
         for stock_id, symbol in STOCKS.items():
-            with conn.cursor() as cur:
+            with conn.transaction(), conn.cursor() as cur:
                 cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
                 if not cur.fetchone()[0]:
                     skipped += 1
@@ -99,7 +99,6 @@ def run():
                               f"({family}) v{result['version']}")
                 processed += 1
                 print(f"{symbol}: training competition complete")
-        conn.commit()
     print(f"Training complete: processed={processed}, skipped={skipped}, "
           f"algorithm_entries_published={published_count}")
 
