@@ -19,7 +19,7 @@ from .calibration import (apply_calibration, calibrate_matured_forecasts,
 from .ml_forecaster import (evaluate_ml_horizon, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
 from .portfolio import build_portfolio_research
 from .stock_universe import STOCKS
-from .algorithm_registry import ensure_algorithm_registry, load_active_algorithms
+from .algorithm_registry import ensure_algorithm_registry
 
 MODEL_NAME = "multi_model_daily_ml_forecast"
 MODEL_VERSION = "6.0.0"
@@ -209,31 +209,48 @@ def _forecast_is_due(cur, stock_id, now):
     return not last_run or last_run <= now - timedelta(hours=DUE_HOURS)
 
 
-def _predict_stock(stock_id, symbol, now):
+def _load_forecast_inputs(cur, now):
+    cur.execute(
+        """with recent as (
+               select distinct stock_id from long_term.model_runs
+               where model_name = %s and created_at > %s
+           )
+           select p.stock_id, p.trade_date, p.close_price
+           from long_term.daily_prices p
+           left join recent r on r.stock_id = p.stock_id
+           where p.stock_id = any(%s) and r.stock_id is null and p.is_complete
+             and p.close_price > 0
+           order by p.stock_id, p.trade_date""",
+        (MODEL_NAME, now - timedelta(hours=DUE_HOURS), list(STOCKS)),
+    )
+    histories = {}
+    for stock_id, day, price in cur.fetchall():
+        histories.setdefault(stock_id, []).append((day, price))
+
+    cur.execute(
+        """select stock_id, analysis_range_days, horizon_days, model_family, version
+           from long_term.stock_algorithm_registry
+           where stock_id = any(%s) and metrics->>'price_cadence' = 'daily'""",
+        (list(histories),),
+    )
+    algorithms = {}
+    for stock_id, range_days, horizon_days, family, version in cur.fetchall():
+        algorithms.setdefault(stock_id, {})[(range_days, horizon_days)] = {
+            "model_family": family, "version": version,
+        }
+    return histories, algorithms
+
+
+def _predict_stock(stock_id, symbol, now, rows, active_algorithms):
     with threadpool_limits(limits=1):
-        return _predict_stock_with_database_slots(stock_id, symbol, now)
+        return _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms)
 
 
-def _predict_stock_with_database_slots(stock_id, symbol, now):
+def _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms):
     forecasts_written = 0
-    with _database_slots, connect() as conn, conn.cursor() as cur:
-        if not _forecast_is_due(cur, stock_id, now):
-            return None
-
-        cur.execute(
-            """select trade_date, close_price
-               from long_term.daily_prices
-               where stock_id = %s and is_complete = true
-                 and close_price is not null and close_price > 0
-               order by trade_date""",
-            (stock_id,),
-        )
-        rows = cur.fetchall()
-        if len(rows) < MIN_TRAIN_POINTS:
-            print(f"{symbol}: skipped; only {len(rows)} complete daily observations")
-            return None
-
-        active_algorithms = load_active_algorithms(cur, stock_id)
+    if len(rows) < MIN_TRAIN_POINTS:
+        print(f"{symbol}: skipped; only {len(rows)} complete daily observations", flush=True)
+        return None
 
     print(f"{symbol}: evaluating {len(rows)} complete daily observations", flush=True)
     origin_week = rows[-1][0]
@@ -380,17 +397,22 @@ def run():
     now = datetime.now(timezone.utc)
     with connect() as conn:
         ensure_algorithm_registry(conn)
+        with conn.cursor() as cur:
+            histories, algorithms = _load_forecast_inputs(cur, now)
 
     worker_count = len(STOCKS)
-    print(f"Starting {worker_count} stock prediction processes", flush=True)
+    print(f"Loaded daily history for {len(histories)} stocks due for prediction", flush=True)
     context = get_context("spawn")
     database_slots = context.BoundedSemaphore(6)
     with ProcessPoolExecutor(
         max_workers=worker_count, mp_context=context,
         initializer=_initialize_worker, initargs=(database_slots,),
     ) as workers:
-        futures = [workers.submit(_predict_stock, stock_id, symbol, now)
-                   for stock_id, symbol in STOCKS.items()]
+        futures = [
+            workers.submit(_predict_stock, stock_id, STOCKS[stock_id], now, rows,
+                           algorithms.get(stock_id, {}))
+            for stock_id, rows in histories.items()
+        ]
         results = [future.result() for future in as_completed(futures)]
 
     with connect() as conn:
