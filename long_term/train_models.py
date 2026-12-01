@@ -3,36 +3,35 @@ import json
 from datetime import timedelta
 
 from .db import connect
-from .ml_forecaster import evaluate_ml_horizon, MIN_FEATURE_HISTORY
+from .ml_forecaster import daily_close_series, evaluate_ml_horizon, MIN_FEATURE_HISTORY
 from .predict_daily import ANALYSIS_RANGES, FORECAST_HORIZONS
 from .stock_universe import STOCKS
 from .algorithm_registry import ensure_algorithm_registry, publish_algorithm
 
 MODEL_NAME = "long_term_daily_model_training"
-MODEL_VERSION = "1.0.0"
+MODEL_VERSION = "2.0.0"
 
 
 def run():
     processed = skipped = published_count = 0
     with connect() as conn:
-        with conn.cursor() as cur:
-            ensure_algorithm_registry(cur)
+        ensure_algorithm_registry(conn)
         for stock_id, symbol in STOCKS.items():
             with conn.cursor() as cur:
-                cur.execute("select pg_try_advisory_xact_lock(%s)", (930000 + stock_id,))
+                cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
                 if not cur.fetchone()[0]:
                     skipped += 1
                     continue
                 cur.execute(
-                    """select week_start, close_price from long_term.weekly_prices
+                    """select trade_date, close_price from long_term.daily_prices
                        where stock_id=%s and is_complete=true
                          and close_price is not null and close_price>0
-                       order by week_start""",
+                       order by trade_date""",
                     (stock_id,),
                 )
                 rows = cur.fetchall()
                 if len(rows) < MIN_FEATURE_HISTORY + 25:
-                    print(f"{symbol}: insufficient weekly history ({len(rows)})")
+                    print(f"{symbol}: insufficient daily history ({len(rows)})")
                     skipped += 1
                     continue
 
@@ -40,19 +39,20 @@ def run():
                 range_results = {}
                 for range_name, range_days in ANALYSIS_RANGES:
                     range_start = origin - timedelta(days=range_days)
-                    prices = [float(price) for week, price in rows
-                              if range_start <= week <= origin]
+                    selected = [(day, price) for day, price in rows if range_start <= day <= origin]
+                    prices = daily_close_series(selected)
                     horizons = {}
                     for horizon_name, horizon_days in FORECAST_HORIZONS:
-                        horizons[horizon_name] = evaluate_ml_horizon(prices, horizon_days)
+                        horizons[horizon_name] = evaluate_ml_horizon(prices, horizon_days, daily=True)
                     range_results[range_name] = {
                         "analysis_range_days": range_days,
-                        "observations": len(prices),
+                        "observations": len(selected),
                         "horizons": horizons,
                     }
 
                 metrics = {
                     "kind": "daily_model_training",
+                    "price_cadence": "daily",
                     "data_through": origin.isoformat(),
                     "method": "chronological candidate competition and non-overlapping walk-forward holdout",
                     "candidate_models": ["ridge", "elastic_net", "random_forest",
@@ -89,7 +89,8 @@ def run():
                                 "holdout_folds": evaluation.get("holdout_folds", 0),
                                 "validation_rows": evaluation.get("validation_rows", 0),
                                 "selection": evaluation.get("initial_selection", {}),
-                                "training_run": run_id,
+                                "training_run": str(run_id),
+                                "price_cadence": "daily",
                             },
                         )
                         published_count += 1
