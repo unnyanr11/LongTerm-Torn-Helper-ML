@@ -23,7 +23,6 @@ from .algorithm_registry import ensure_algorithm_registry
 
 MODEL_NAME = "multi_model_daily_ml_forecast"
 MODEL_VERSION = "6.0.0"
-DUE_HOURS = 24
 MIN_TRAIN_POINTS = 26
 MIN_VALIDATION_POINTS = 3
 
@@ -191,33 +190,17 @@ def _write_portfolio_allocations(conn, now):
                 f"{type(exc).__name__}: {exc}"
             )
 
-def _forecast_is_due(cur, stock_id, now):
+def _load_forecast_inputs(cur):
     cur.execute(
-        """select max(created_at) from long_term.model_runs
-           where stock_id = %s and model_name = %s""",
-        (stock_id, MODEL_NAME),
+        """select stock_id, trade_date, close_price
+           from long_term.daily_prices
+           where stock_id = any(%s) and is_complete and close_price > 0
+           order by stock_id, trade_date""",
+        (list(STOCKS),),
     )
-    last_run = cur.fetchone()[0]
-    return not last_run or last_run <= now - timedelta(hours=DUE_HOURS)
-
-
-def _load_forecast_inputs(cur, now):
-    cur.execute(
-        """with recent as (
-               select distinct stock_id from long_term.model_runs
-               where model_name = %s and created_at > %s
-           )
-           select p.stock_id, p.trade_date, p.close_price
-           from long_term.daily_prices p
-           left join recent r on r.stock_id = p.stock_id
-           where p.stock_id = any(%s) and r.stock_id is null and p.is_complete
-             and p.close_price > 0
-           order by p.stock_id, p.trade_date""",
-        (MODEL_NAME, now - timedelta(hours=DUE_HOURS), list(STOCKS)),
-    )
-    histories = {}
+    histories = {stock_id: [] for stock_id in STOCKS}
     for stock_id, day, price in cur.fetchall():
-        histories.setdefault(stock_id, []).append((day, price))
+        histories[stock_id].append((day, price))
 
     cur.execute(
         """select stock_id, analysis_range_days, horizon_days, model_family, version
@@ -388,10 +371,10 @@ def run():
     with connect() as conn:
         ensure_algorithm_registry(conn)
         with conn.cursor() as cur:
-            histories, algorithms = _load_forecast_inputs(cur, now)
+            histories, algorithms = _load_forecast_inputs(cur)
 
     worker_count = len(STOCKS)
-    print(f"Loaded daily history for {len(histories)} stocks due for prediction", flush=True)
+    print(f"Loaded daily history for {sum(bool(rows) for rows in histories.values())}/{worker_count} stocks", flush=True)
     with ProcessPoolExecutor(max_workers=worker_count, mp_context=get_context("spawn")) as workers:
         jobs = {
             workers.submit(_predict_stock, STOCKS[stock_id], rows, algorithms.get(stock_id, {})): stock_id
@@ -403,13 +386,12 @@ def run():
     with connect() as conn, conn.transaction(), conn.cursor() as cur:
         publish = []
         for stock_id, result in sorted(fitted.items()):
-            if result is None or not _forecast_is_due(cur, stock_id, now):
+            if result is None:
                 continue
             cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
             if not cur.fetchone()[0]:
                 raise RuntimeError(f"{STOCKS[stock_id]} is locked by another worker; batch was not published")
-            if _forecast_is_due(cur, stock_id, now):
-                publish.append((stock_id, result))
+            publish.append((stock_id, result))
 
         for stock_id, result in publish:
             forecasts_written += _save_stock_forecasts(cur, stock_id, result)
