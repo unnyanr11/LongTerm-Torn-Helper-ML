@@ -191,14 +191,6 @@ def _write_portfolio_allocations(conn, now):
                 f"{type(exc).__name__}: {exc}"
             )
 
-_database_slots = None
-
-
-def _initialize_worker(database_slots):
-    global _database_slots
-    _database_slots = database_slots
-
-
 def _forecast_is_due(cur, stock_id, now):
     cur.execute(
         """select max(created_at) from long_term.model_runs
@@ -241,20 +233,18 @@ def _load_forecast_inputs(cur, now):
     return histories, algorithms
 
 
-def _predict_stock(stock_id, symbol, now, rows, active_algorithms):
+def _predict_stock(symbol, rows, active_algorithms):
     with threadpool_limits(limits=1):
-        return _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms)
+        return _fit_stock(symbol, rows, active_algorithms)
 
 
-def _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms):
-    forecasts_written = 0
+def _fit_stock(symbol, rows, active_algorithms):
     if len(rows) < MIN_TRAIN_POINTS:
         print(f"{symbol}: skipped; only {len(rows)} complete daily observations", flush=True)
         return None
 
     print(f"{symbol}: evaluating {len(rows)} complete daily observations", flush=True)
     origin_week = rows[-1][0]
-    origin_price = float(rows[-1][1])
     range_results = {}
     features_at = cache_origin_features(daily_close_series(rows))
 
@@ -308,7 +298,6 @@ def _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms):
                 ))
         range_results[range_name] = result
 
-    overall_status = "research"
     all_metrics = {
         "analysis_ranges": {
             name: {k: v for k, v in result.items() if k != "_pending"}
@@ -325,74 +314,72 @@ def _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms):
     }
 
 
-    with _database_slots, connect() as conn, conn.transaction(), conn.cursor() as cur:
-        cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
-        if not cur.fetchone()[0] or not _forecast_is_due(cur, stock_id, now):
-            return None
+    supported = sum(len(result.get("_pending", [])) for result in range_results.values())
+    print(f"{symbol}: fitted {supported}/91 combinations", flush=True)
+    return rows, range_results, all_metrics
 
-        cur.execute(
-            """insert into long_term.model_runs
-               (stock_id, model_name, model_version, data_through,
-                training_start, validation_start, test_start, metrics, status)
-               values (%s,%s,%s,%s,%s,%s,null,%s::jsonb,%s)
-               returning run_id""",
-            (
-                stock_id, MODEL_NAME, MODEL_VERSION, origin_week,
-                rows[0][0], rows[max(1, int(len(rows) * 0.70))][0],
-                json.dumps(all_metrics), overall_status,
-            ),
-        )
-        run_id = cur.fetchone()[0]
 
-        for result in range_results.values():
-            for item in result.get("_pending", []):
-                range_days, horizon_days, raw_predicted, validation = item
-                horizon_validation = validation["horizon_validation"]
-                # Matured forecast outcomes are recalibrated automatically.
-                # A candidate is promoted only after a chronological holdout win.
-                calibration_candidate = calibrate_matured_forecasts(
-                    cur, stock_id, range_days, horizon_days
-                )
-                active_calibration = get_active_calibration(
-                    cur, stock_id, range_days, horizon_days
-                )
-                predicted = apply_calibration(
-                    raw_predicted, origin_price, active_calibration
-                )
-                predicted_return = (predicted / origin_price - 1.0) * 100.0
-                effective_days = horizon_days
-                target_date = origin_week + timedelta(days=effective_days)
-                signal = _forecast_signal(predicted, origin_price, horizon_validation)
-                validation["calibration"] = {
-                    "active": active_calibration,
-                    "candidate": calibration_candidate,
-                    "raw_predicted_price": raw_predicted,
-                }
-                validation_json = json.dumps(validation)
-                cur.execute(
-                    """insert into long_term.forecasts
-                       (stock_id, model_run_id, origin_week, target_week,
-                        origin_price, predicted_price, predicted_return_pct,
-                        signal, validation, analysis_range_days, horizon_days)
-                       values (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
-                       on conflict (stock_id, model_run_id, analysis_range_days, horizon_days)
-                       do nothing""",
-                    (
-                        stock_id, run_id, origin_week, target_date,
-                        origin_price, predicted, predicted_return,
-                        signal, validation_json, range_days, horizon_days,
-                    ),
-                )
-                forecasts_written += cur.rowcount
+def _save_stock_forecasts(cur, stock_id, fitted):
+    rows, range_results, all_metrics = fitted
+    origin_week, origin_price = rows[-1]
+    origin_price = float(origin_price)
+    overall_status = "research"
+    forecasts_written = 0
+    cur.execute(
+        """insert into long_term.model_runs
+           (stock_id, model_name, model_version, data_through,
+            training_start, validation_start, test_start, metrics, status)
+           values (%s,%s,%s,%s,%s,%s,null,%s::jsonb,%s)
+           returning run_id""",
+        (
+            stock_id, MODEL_NAME, MODEL_VERSION, origin_week,
+            rows[0][0], rows[max(1, int(len(rows) * 0.70))][0],
+            json.dumps(all_metrics), overall_status,
+        ),
+    )
+    run_id = cur.fetchone()[0]
 
-        supported = sum(
-            len(result.get("_pending", []))
-            for result in range_results.values()
-        )
-        print(
-            f"{symbol}: {overall_status}; {len(rows)} complete days; "
-            f"{supported}/91 combinations generated"
-        )
+    for result in range_results.values():
+        for item in result.get("_pending", []):
+            range_days, horizon_days, raw_predicted, validation = item
+            horizon_validation = validation["horizon_validation"]
+            # Matured forecast outcomes are recalibrated automatically.
+            # A candidate is promoted only after a chronological holdout win.
+            calibration_candidate = calibrate_matured_forecasts(
+                cur, stock_id, range_days, horizon_days
+            )
+            active_calibration = get_active_calibration(
+                cur, stock_id, range_days, horizon_days
+            )
+            predicted = apply_calibration(
+                raw_predicted, origin_price, active_calibration
+            )
+            predicted_return = (predicted / origin_price - 1.0) * 100.0
+            effective_days = horizon_days
+            target_date = origin_week + timedelta(days=effective_days)
+            signal = _forecast_signal(predicted, origin_price, horizon_validation)
+            validation["calibration"] = {
+                "active": active_calibration,
+                "candidate": calibration_candidate,
+                "raw_predicted_price": raw_predicted,
+            }
+            validation_json = json.dumps(validation)
+            cur.execute(
+                """insert into long_term.forecasts
+                   (stock_id, model_run_id, origin_week, target_week,
+                    origin_price, predicted_price, predicted_return_pct,
+                    signal, validation, analysis_range_days, horizon_days)
+                   values (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
+                   on conflict (stock_id, model_run_id, analysis_range_days, horizon_days)
+                   do nothing""",
+                (
+                    stock_id, run_id, origin_week, target_date,
+                    origin_price, predicted, predicted_return,
+                    signal, validation_json, range_days, horizon_days,
+                ),
+            )
+            forecasts_written += cur.rowcount
+
     return forecasts_written
 
 
@@ -405,26 +392,35 @@ def run():
 
     worker_count = len(STOCKS)
     print(f"Loaded daily history for {len(histories)} stocks due for prediction", flush=True)
-    context = get_context("spawn")
-    database_slots = context.BoundedSemaphore(6)
-    with ProcessPoolExecutor(
-        max_workers=worker_count, mp_context=context,
-        initializer=_initialize_worker, initargs=(database_slots,),
-    ) as workers:
-        futures = [
-            workers.submit(_predict_stock, stock_id, STOCKS[stock_id], now, rows,
-                           algorithms.get(stock_id, {}))
+    with ProcessPoolExecutor(max_workers=worker_count, mp_context=get_context("spawn")) as workers:
+        jobs = {
+            workers.submit(_predict_stock, STOCKS[stock_id], rows, algorithms.get(stock_id, {})): stock_id
             for stock_id, rows in histories.items()
-        ]
-        results = [future.result() for future in as_completed(futures)]
+        }
+        fitted = {jobs[job]: job.result() for job in as_completed(jobs)}
+
+    processed = forecasts_written = 0
+    with connect() as conn, conn.transaction(), conn.cursor() as cur:
+        publish = []
+        for stock_id, result in sorted(fitted.items()):
+            if result is None or not _forecast_is_due(cur, stock_id, now):
+                continue
+            cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
+            if not cur.fetchone()[0]:
+                raise RuntimeError(f"{STOCKS[stock_id]} is locked by another worker; batch was not published")
+            if _forecast_is_due(cur, stock_id, now):
+                publish.append((stock_id, result))
+
+        for stock_id, result in publish:
+            forecasts_written += _save_stock_forecasts(cur, stock_id, result)
+            processed += 1
 
     with connect() as conn:
         _write_portfolio_allocations(conn, now)
 
-    completed = [count for count in results if count is not None]
     print(
-        f"Daily cycle complete: processed={len(completed)}, "
-        f"skipped={worker_count - len(completed)}, forecasts_written={sum(completed)}",
+        f"Daily cycle complete: processed={processed}, "
+        f"skipped={worker_count - processed}, forecasts_written={forecasts_written}",
         flush=True,
     )
 
