@@ -6,9 +6,12 @@ recorded as insufficient rather than padded or fabricated.
 """
 import json
 import math
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
+from threadpoolctl import threadpool_limits
 
 from .db import connect
 from .calibration import (apply_calibration, calibrate_matured_forecasts,
@@ -188,186 +191,193 @@ def _write_portfolio_allocations(conn, now):
                 f"{type(exc).__name__}: {exc}"
             )
 
-def run():
-    now = datetime.now(timezone.utc)
-    processed = skipped = forecasts_written = 0
+def _predict_stock(stock_id, symbol, now):
+    forecasts_written = 0
+    with threadpool_limits(limits=1), connect() as conn, conn.transaction(), conn.cursor() as cur:
+        # Transaction-scoped lock prevents concurrent workers for a stock.
+        cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
+        if not cur.fetchone()[0]:
+            return None
 
-    with connect() as conn:
-        ensure_algorithm_registry(conn)
-        for stock_id, symbol in STOCKS.items():
-            with conn.transaction(), conn.cursor() as cur:
-                # Transaction-scoped lock prevents concurrent workers for a stock.
-                cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
-                if not cur.fetchone()[0]:
-                    skipped += 1
-                    continue
+        cur.execute(
+            """select max(created_at) from long_term.model_runs
+               where stock_id = %s and model_name = %s""",
+            (stock_id, MODEL_NAME),
+        )
+        last_run = cur.fetchone()[0]
+        if last_run and last_run > now - timedelta(hours=DUE_HOURS):
+            return None
 
-                cur.execute(
-                    """select max(created_at) from long_term.model_runs
-                       where stock_id = %s and model_name = %s""",
-                    (stock_id, MODEL_NAME),
-                )
-                last_run = cur.fetchone()[0]
-                if last_run and last_run > now - timedelta(hours=DUE_HOURS):
-                    skipped += 1
-                    continue
+        cur.execute(
+            """select trade_date, close_price
+               from long_term.daily_prices
+               where stock_id = %s and is_complete = true
+                 and close_price is not null and close_price > 0
+               order by trade_date""",
+            (stock_id,),
+        )
+        rows = cur.fetchall()
+        if len(rows) < MIN_TRAIN_POINTS:
+            print(f"{symbol}: skipped; only {len(rows)} complete daily observations")
+            return None
 
-                cur.execute(
-                    """select trade_date, close_price
-                       from long_term.daily_prices
-                       where stock_id = %s and is_complete = true
-                         and close_price is not null and close_price > 0
-                       order by trade_date""",
-                    (stock_id,),
-                )
-                rows = cur.fetchall()
-                if len(rows) < MIN_TRAIN_POINTS:
-                    print(f"{symbol}: skipped; only {len(rows)} complete daily observations")
-                    skipped += 1
-                    continue
+        active_algorithms = load_active_algorithms(cur, stock_id)
+        print(f"{symbol}: evaluating {len(rows)} complete daily observations", flush=True)
+        origin_week = rows[-1][0]
+        origin_price = float(rows[-1][1])
+        range_results = {}
 
-                active_algorithms = load_active_algorithms(cur, stock_id)
-                print(f"{symbol}: evaluating {len(rows)} complete daily observations", flush=True)
-                origin_week = rows[-1][0]
-                origin_price = float(rows[-1][1])
-                range_results = {}
+        for range_name, range_days in ANALYSIS_RANGES:
+            selected = _range_rows(rows, origin_week, range_days)
+            prices = daily_close_series(selected)
+            result = {
+                "analysis_range": range_name,
+                "analysis_range_days": range_days,
+                "observations": len(selected),
+                "first_observation": selected[0][0].isoformat() if selected else None,
+                "status": "insufficient_data",
+            }
 
-                for range_name, range_days in ANALYSIS_RANGES:
-                    selected = _range_rows(rows, origin_week, range_days)
-                    prices = daily_close_series(selected)
-                    result = {
+            if len(prices) >= MIN_TRAIN_POINTS:
+                result["status"] = "research"
+
+                for horizon_name, horizon_days in FORECAST_HORIZONS:
+                    registry_entry = active_algorithms.get((range_days, horizon_days))
+                    horizon_validation = evaluate_ml_horizon(
+                        prices, horizon_days, daily=True,
+                        preferred_model=(registry_entry["model_family"] if registry_entry else None),
+                    )
+                    predicted = horizon_validation.get("latest_predicted_price")
+                    if predicted is None:
+                        continue
+
+                    # Matured forecast outcomes are recalibrated automatically.
+                    # A candidate is promoted only after a chronological holdout win.
+                    calibration_candidate = calibrate_matured_forecasts(
+                        cur, stock_id, range_days, horizon_days
+                    )
+                    active_calibration = get_active_calibration(
+                        cur, stock_id, range_days, horizon_days
+                    )
+                    raw_predicted = float(predicted)
+                    predicted = apply_calibration(
+                        raw_predicted, origin_price, active_calibration
+                    )
+                    predicted_return = (predicted / origin_price - 1.0) * 100.0
+                    effective_days = horizon_days
+                    target_date = origin_week + timedelta(days=effective_days)
+                    signal = _forecast_signal(predicted, origin_price, horizon_validation)
+                    forecast_validation = {
                         "analysis_range": range_name,
                         "analysis_range_days": range_days,
-                        "observations": len(selected),
-                        "first_observation": selected[0][0].isoformat() if selected else None,
-                        "status": "insufficient_data",
+                        "forecast_horizon": horizon_name,
+                        "requested_horizon_days": horizon_days,
+                        "effective_horizon_days": effective_days,
+                        "price_cadence": "daily",
+                        "horizon_validation": horizon_validation,
+                        "selected_model": horizon_validation.get("selected_model"),
+                        "selected_algorithm_id": horizon_validation.get("selected_algorithm_id"),
+                        "algorithm_selection_source": horizon_validation.get("algorithm_selection_source"),
+                        "algorithm_registry_version": (registry_entry.get("version") if registry_entry else None),
+                        "holdout_metrics": horizon_validation.get("holdout"),
+                        "calibration": {
+                            "active": active_calibration,
+                            "candidate": calibration_candidate,
+                            "raw_predicted_price": raw_predicted,
+                        },
+                        "observations": len(prices),
+                        "data_through": origin_week.isoformat(),
+                        "note": "Projection from completed UTC daily closes.",
                     }
+                    result.setdefault("forecasts", []).append(horizon_name)
+                    pending_forecasts = result.setdefault("_pending", [])
+                    pending_forecasts.append((
+                        range_days, horizon_days, target_date,
+                        predicted, predicted_return, signal,
+                        json.dumps(forecast_validation),
+                    ))
+            range_results[range_name] = result
 
-                    if len(prices) >= MIN_TRAIN_POINTS:
-                        result["status"] = "research"
+        overall_status = "research"
+        all_metrics = {
+            "analysis_ranges": {
+                name: {k: v for k, v in result.items() if k != "_pending"}
+                for name, result in range_results.items()
+            },
+            "forecast_horizons_days": {
+                name: days for name, days in FORECAST_HORIZONS
+            },
+            "minimum_training_observations": MIN_TRAIN_POINTS,
+            "model_candidates": ["ridge", "random_forest", "extra_trees", "hist_gradient_boosting"],
+            "model_selection": "chronological validation followed by non-overlapping holdout evaluation",
+            "validation_rule": "horizon-specific non-overlapping walk-forward MAE must beat last-close baseline by at least 5%, with at least 3 folds",
+            "daily_horizon_mapping": "requested calendar days from the origin close",
+        }
 
-                        for horizon_name, horizon_days in FORECAST_HORIZONS:
-                            registry_entry = active_algorithms.get((range_days, horizon_days))
-                            horizon_validation = evaluate_ml_horizon(
-                                prices, horizon_days, daily=True,
-                                preferred_model=(registry_entry["model_family"] if registry_entry else None),
-                            )
-                            predicted = horizon_validation.get("latest_predicted_price")
-                            if predicted is None:
-                                continue
+        cur.execute(
+            """insert into long_term.model_runs
+               (stock_id, model_name, model_version, data_through,
+                training_start, validation_start, test_start, metrics, status)
+               values (%s,%s,%s,%s,%s,%s,null,%s::jsonb,%s)
+               returning run_id""",
+            (
+                stock_id, MODEL_NAME, MODEL_VERSION, origin_week,
+                rows[0][0], rows[max(1, int(len(rows) * 0.70))][0],
+                json.dumps(all_metrics), overall_status,
+            ),
+        )
+        run_id = cur.fetchone()[0]
 
-                            # Matured forecast outcomes are recalibrated automatically.
-                            # A candidate is promoted only after a chronological holdout win.
-                            calibration_candidate = calibrate_matured_forecasts(
-                                cur, stock_id, range_days, horizon_days
-                            )
-                            active_calibration = get_active_calibration(
-                                cur, stock_id, range_days, horizon_days
-                            )
-                            raw_predicted = float(predicted)
-                            predicted = apply_calibration(
-                                raw_predicted, origin_price, active_calibration
-                            )
-                            predicted_return = (predicted / origin_price - 1.0) * 100.0
-                            effective_days = horizon_days
-                            target_date = origin_week + timedelta(days=effective_days)
-                            signal = _forecast_signal(predicted, origin_price, horizon_validation)
-                            forecast_validation = {
-                                "analysis_range": range_name,
-                                "analysis_range_days": range_days,
-                                "forecast_horizon": horizon_name,
-                                "requested_horizon_days": horizon_days,
-                                "effective_horizon_days": effective_days,
-                                "price_cadence": "daily",
-                                "horizon_validation": horizon_validation,
-                                "selected_model": horizon_validation.get("selected_model"),
-                                "selected_algorithm_id": horizon_validation.get("selected_algorithm_id"),
-                                "algorithm_selection_source": horizon_validation.get("algorithm_selection_source"),
-                                "algorithm_registry_version": (registry_entry.get("version") if registry_entry else None),
-                                "holdout_metrics": horizon_validation.get("holdout"),
-                                "calibration": {
-                                    "active": active_calibration,
-                                    "candidate": calibration_candidate,
-                                    "raw_predicted_price": raw_predicted,
-                                },
-                                "observations": len(prices),
-                                "data_through": origin_week.isoformat(),
-                                "note": "Projection from completed UTC daily closes.",
-                            }
-                            result.setdefault("forecasts", []).append(horizon_name)
-                            pending_forecasts = result.setdefault("_pending", [])
-                            pending_forecasts.append((
-                                range_days, horizon_days, target_date,
-                                predicted, predicted_return, signal,
-                                json.dumps(forecast_validation),
-                            ))
-                    range_results[range_name] = result
-
-                overall_status = "research"
-                all_metrics = {
-                    "analysis_ranges": {
-                        name: {k: v for k, v in result.items() if k != "_pending"}
-                        for name, result in range_results.items()
-                    },
-                    "forecast_horizons_days": {
-                        name: days for name, days in FORECAST_HORIZONS
-                    },
-                    "minimum_training_observations": MIN_TRAIN_POINTS,
-                    "model_candidates": ["ridge", "random_forest", "extra_trees", "hist_gradient_boosting"],
-                    "model_selection": "chronological validation followed by non-overlapping holdout evaluation",
-                    "validation_rule": "horizon-specific non-overlapping walk-forward MAE must beat last-close baseline by at least 5%, with at least 3 folds",
-                    "daily_horizon_mapping": "requested calendar days from the origin close",
-                }
-
+        for result in range_results.values():
+            for item in result.get("_pending", []):
+                range_days, horizon_days, target_date, predicted, predicted_return, signal, validation_json = item
                 cur.execute(
-                    """insert into long_term.model_runs
-                       (stock_id, model_name, model_version, data_through,
-                        training_start, validation_start, test_start, metrics, status)
-                       values (%s,%s,%s,%s,%s,%s,null,%s::jsonb,%s)
-                       returning run_id""",
+                    """insert into long_term.forecasts
+                       (stock_id, model_run_id, origin_week, target_week,
+                        origin_price, predicted_price, predicted_return_pct,
+                        signal, validation, analysis_range_days, horizon_days)
+                       values (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
+                       on conflict (stock_id, model_run_id, analysis_range_days, horizon_days)
+                       do nothing""",
                     (
-                        stock_id, MODEL_NAME, MODEL_VERSION, origin_week,
-                        rows[0][0], rows[max(1, int(len(rows) * 0.70))][0],
-                        json.dumps(all_metrics), overall_status,
+                        stock_id, run_id, origin_week, target_date,
+                        origin_price, predicted, predicted_return,
+                        signal, validation_json, range_days, horizon_days,
                     ),
                 )
-                run_id = cur.fetchone()[0]
+                forecasts_written += cur.rowcount
 
-                for result in range_results.values():
-                    for item in result.get("_pending", []):
-                        range_days, horizon_days, target_date, predicted, predicted_return, signal, validation_json = item
-                        cur.execute(
-                            """insert into long_term.forecasts
-                               (stock_id, model_run_id, origin_week, target_week,
-                                origin_price, predicted_price, predicted_return_pct,
-                                signal, validation, analysis_range_days, horizon_days)
-                               values (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
-                               on conflict (stock_id, model_run_id, analysis_range_days, horizon_days)
-                               do nothing""",
-                            (
-                                stock_id, run_id, origin_week, target_date,
-                                origin_price, predicted, predicted_return,
-                                signal, validation_json, range_days, horizon_days,
-                            ),
-                        )
-                        forecasts_written += cur.rowcount
+        supported = sum(
+            len(result.get("_pending", []))
+            for result in range_results.values()
+        )
+        print(
+            f"{symbol}: {overall_status}; {len(rows)} complete days; "
+            f"{supported}/91 combinations generated"
+        )
+    return forecasts_written
 
-                processed += 1
-                supported = sum(
-                    len(result.get("_pending", []))
-                    for result in range_results.values()
-                )
-                print(
-                    f"{symbol}: {overall_status}; {len(rows)} complete days; "
-                    f"{supported}/91 combinations generated"
-                )
 
+def run():
+    now = datetime.now(timezone.utc)
+    with connect() as conn:
+        ensure_algorithm_registry(conn)
+
+    worker_count = len(STOCKS)
+    print(f"Starting {worker_count} stock prediction processes", flush=True)
+    with ProcessPoolExecutor(max_workers=worker_count, mp_context=get_context("spawn")) as workers:
+        futures = [workers.submit(_predict_stock, stock_id, symbol, now)
+                   for stock_id, symbol in STOCKS.items()]
+        results = [future.result() for future in as_completed(futures)]
+
+    with connect() as conn:
         _write_portfolio_allocations(conn, now)
-        conn.commit()
 
+    completed = [count for count in results if count is not None]
     print(
-        f"Daily cycle complete: processed={processed}, skipped={skipped}, "
-        f"forecasts_written={forecasts_written}"
+        f"Daily cycle complete: processed={len(completed)}, "
+        f"skipped={worker_count - len(completed)}, forecasts_written={sum(completed)}",
+        flush=True,
     )
 
 
