@@ -195,7 +195,7 @@ def run():
     with connect() as conn:
         ensure_algorithm_registry(conn)
         for stock_id, symbol in STOCKS.items():
-            with conn.cursor() as cur:
+            with conn.transaction(), conn.cursor() as cur:
                 # Transaction-scoped lock prevents concurrent workers for a stock.
                 cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
                 if not cur.fetchone()[0]:
@@ -227,6 +227,7 @@ def run():
                     continue
 
                 active_algorithms = load_active_algorithms(cur, stock_id)
+                print(f"{symbol}: evaluating {len(rows)} complete daily observations", flush=True)
                 origin_week = rows[-1][0]
                 origin_price = float(rows[-1][1])
                 range_results = {}
