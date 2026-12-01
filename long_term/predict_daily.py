@@ -193,6 +193,7 @@ def run():
     processed = skipped = forecasts_written = 0
 
     with connect() as conn:
+        ensure_algorithm_registry(conn)
         for stock_id, symbol in STOCKS.items():
             with conn.cursor() as cur:
                 # Transaction-scoped lock prevents concurrent workers for a stock.
@@ -225,7 +226,6 @@ def run():
                     skipped += 1
                     continue
 
-                ensure_algorithm_registry(cur)
                 active_algorithms = load_active_algorithms(cur, stock_id)
                 origin_week = rows[-1][0]
                 origin_price = float(rows[-1][1])

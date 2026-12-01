@@ -28,8 +28,44 @@ def family_for_algorithm_id(algorithm_id: int) -> str:
         raise ValueError(f"Unknown long-term algorithm ID: {algorithm_id}") from exc
 
 
-def ensure_algorithm_registry(cur) -> None:
-    """Create the additive private registry if this deployment has not migrated yet."""
+def _registry_is_current(cur) -> bool:
+    cur.execute("""
+        select
+            exists (
+                select 1 from pg_class
+                where oid = to_regclass('long_term.stock_algorithm_registry') and relrowsecurity
+            ) and exists (
+                select 1 from pg_constraint
+                where conrelid = to_regclass('long_term.stock_algorithm_registry')
+                  and conname = 'stock_algorithm_registry_algorithm_id_check'
+                  and pg_get_constraintdef(oid) like '%algorithm_id <= 7%'
+            ) and exists (
+                select 1 from pg_constraint
+                where conrelid = to_regclass('long_term.stock_algorithm_registry')
+                  and conname = 'stock_algorithm_registry_model_family_check'
+                  and pg_get_constraintdef(oid) like '%ridge_elastic_blend%'
+            ) and not exists (
+                select 1 from pg_constraint
+                where conrelid = to_regclass('long_term.stock_algorithm_registry')
+                  and conname = 'stock_algorithm_registry_check'
+            )
+    """)
+    return bool(cur.fetchone()[0])
+
+
+def ensure_algorithm_registry(conn) -> None:
+    """Use a short, separate transaction for registry initialization or upgrade."""
+    with conn.transaction(), conn.cursor() as cur:
+        if _registry_is_current(cur):
+            return
+        # Serialize concurrent initialization and check again after acquiring the lock.
+        cur.execute("select pg_advisory_xact_lock(909999)")
+        if _registry_is_current(cur):
+            return
+        _upgrade_algorithm_registry(cur)
+
+
+def _upgrade_algorithm_registry(cur) -> None:
     cur.execute("""
         create table if not exists long_term.stock_algorithm_registry (
             stock_id integer not null,

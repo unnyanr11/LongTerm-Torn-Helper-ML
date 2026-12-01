@@ -17,8 +17,7 @@ MODEL_VERSION = "4.0.0"
 def run():
     processed = skipped = 0
     with connect() as conn:
-        with conn.cursor() as cur:
-            ensure_algorithm_registry(cur)
+        ensure_algorithm_registry(conn)
         for stock_id, symbol in STOCKS.items():
             with conn.cursor() as cur:
                 cur.execute("select pg_try_advisory_xact_lock(%s)", (910000 + stock_id,))
