@@ -16,7 +16,7 @@ from threadpoolctl import threadpool_limits
 from .db import connect
 from .calibration import (apply_calibration, calibrate_matured_forecasts,
                           get_active_calibration)
-from .ml_forecaster import (evaluate_ml_horizon, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
+from .ml_forecaster import (cache_origin_features, evaluate_ml_horizon, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
 from .portfolio import build_portfolio_research
 from .stock_universe import STOCKS
 from .algorithm_registry import ensure_algorithm_registry
@@ -256,6 +256,7 @@ def _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms):
     origin_week = rows[-1][0]
     origin_price = float(rows[-1][1])
     range_results = {}
+    features_at = cache_origin_features(daily_close_series(rows))
 
     for range_name, range_days in ANALYSIS_RANGES:
         selected = _range_rows(rows, origin_week, range_days)
@@ -270,11 +271,13 @@ def _fit_and_save_stock(stock_id, symbol, now, rows, active_algorithms):
 
         if len(prices) >= MIN_TRAIN_POINTS:
             result["status"] = "research"
+            offset = (selected[0][0] - rows[0][0]).days
 
             for horizon_name, horizon_days in FORECAST_HORIZONS:
                 registry_entry = active_algorithms.get((range_days, horizon_days))
                 horizon_validation = evaluate_ml_horizon(
                     prices, horizon_days, daily=True,
+                    features_at=lambda origin: features_at(offset + origin),
                     preferred_model=(registry_entry["model_family"] if registry_entry else None),
                 )
                 predicted = horizon_validation.get("latest_predicted_price")

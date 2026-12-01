@@ -1,4 +1,5 @@
 """Feature-based ML forecasting with chronological model selection and holdout testing."""
+from functools import lru_cache
 import math
 import os
 import warnings
@@ -75,7 +76,19 @@ def _features(prices, index):
     return np.asarray(out, dtype=float)
 
 
-def build_supervised(prices, horizon_days, *, daily=False):
+def cache_origin_features(prices):
+    """Reuse a stock's fixed-length feature windows across lookbacks and horizons."""
+    @lru_cache(maxsize=None)
+    def features_at(index):
+        try:
+            return _features(prices, index)
+        except ValueError:
+            return None
+
+    return features_at
+
+
+def build_supervised(prices, horizon_days, *, daily=False, features_at=None):
     values = np.asarray(prices, dtype=float)
     if (not daily and np.any(~np.isfinite(values))) or np.any(values <= 0):
         raise ValueError("Prices must be finite and positive")
@@ -84,10 +97,15 @@ def build_supervised(prices, horizon_days, *, daily=False):
     for origin in range(MIN_FEATURE_HISTORY, len(values) - step):
         if not np.isfinite(values[origin + step]):
             continue
-        try:
-            row = _features(values, origin)
-        except ValueError:
-            continue
+        if features_at is None:
+            try:
+                row = _features(values, origin)
+            except ValueError:
+                continue
+        else:
+            row = features_at(origin)
+            if row is None:
+                continue
         target = math.log(values[origin + step] / values[origin])
         if not math.isfinite(target):
             continue
@@ -209,10 +227,10 @@ def _select_model(X_train, y_train, X_valid, y_valid):
                     "ranking_method": "validation MAE, then RMSE, then directional accuracy",
                     "candidates": results}
 
-def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None, daily=False):
+def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None, daily=False, features_at=None):
     """Select on an earlier chronological segment; report only later holdout folds."""
     values = np.asarray(prices, dtype=float)
-    X, y, origins, target_indices = build_supervised(values, horizon_days, daily=daily)
+    X, y, origins, target_indices = build_supervised(values, horizon_days, daily=daily, features_at=features_at)
     if len(y) < MIN_SUPERVISED_ROWS + MIN_VALIDATION_ROWS + MIN_TEST_FOLDS:
         return {
             "status": "insufficient_ml_history",
