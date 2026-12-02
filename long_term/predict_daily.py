@@ -15,6 +15,7 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 from .db import connect
+from .price_cache import daily_closes
 from .calibration import (apply_calibration, calibrate_matured_forecasts,
                           get_active_calibration)
 from .ml_forecaster import (cache_origin_features, evaluate_ml_horizon, fit_research_forecast, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
@@ -193,16 +194,7 @@ def _write_portfolio_allocations(conn, now):
             )
 
 def _load_forecast_inputs(cur):
-    cur.execute(
-        """select stock_id, trade_date, close_price
-           from long_term.daily_prices
-           where stock_id = any(%s) and is_complete and close_price > 0
-           order by stock_id, trade_date""",
-        (list(STOCKS),),
-    )
-    histories = {stock_id: [] for stock_id in STOCKS}
-    for stock_id, day, price in cur.fetchall():
-        histories[stock_id].append((day, price))
+    histories = {stock_id: daily_closes(cur, stock_id) for stock_id in STOCKS}
 
     cur.execute(
         """select stock_id, analysis_range_days, horizon_days, model_family, version

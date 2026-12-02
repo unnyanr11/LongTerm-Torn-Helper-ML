@@ -32,10 +32,22 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run tests
         run: python -m unittest discover -s tests -v
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        id: daily_cache
+        with:
+          path: .long-term-price-cache
+          key: long-term-daily-prices-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: long-term-daily-prices-v1-
       - name: Backtest all stocks, windows and horizons
         env:
+          LONG_TERM_PRICE_CACHE: .long-term-price-cache
           LONG_TERM_DATABASE_URL: ${{ secrets.LONG_TERM_DATABASE_URL }}
         run: python -m long_term.backtest
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        if: ${{ !cancelled() && steps.daily_cache.outputs.cache-primary-key != '' && hashFiles('.long-term-price-cache/*.json') != '' }}
+        with:
+          path: .long-term-price-cache
+          key: ${{ steps.daily_cache.outputs.cache-primary-key }}
 
   # Run the 24-hour relay in parallel with the backtest so its timer starts
   # when the workflow starts, not when backtesting finishes.

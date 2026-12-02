@@ -30,12 +30,24 @@ jobs:
         run: |
           python -m compileall -q long_term tests
           python -m unittest discover -s tests -v
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        id: daily_cache
+        with:
+          path: .long-term-price-cache
+          key: long-term-daily-prices-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: long-term-daily-prices-v1-
       - name: Train candidates and publish validated stock-specific winners
         env:
+          LONG_TERM_PRICE_CACHE: .long-term-price-cache
           LONG_TERM_DATABASE_URL: ${{ secrets.LONG_TERM_DATABASE_URL }}
           LONG_MIN_EXPECTED_NET_RETURN: ${{ vars.LONG_MIN_EXPECTED_NET_RETURN || '0.002' }}
           LONG_ROUND_TRIP_COST: ${{ vars.LONG_ROUND_TRIP_COST || '0.002' }}
         run: python -m long_term.train_models
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        if: ${{ !cancelled() && steps.daily_cache.outputs.cache-primary-key != '' && hashFiles('.long-term-price-cache/*.json') != '' }}
+        with:
+          path: .long-term-price-cache
+          key: ${{ steps.daily_cache.outputs.cache-primary-key }}
 
   # Start this 24-hour relay in parallel with training; the timer is anchored
   # to workflow start, not to completion of the training workload. The sleep stays below GitHub's six-hour limit.

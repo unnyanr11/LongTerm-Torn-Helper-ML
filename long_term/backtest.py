@@ -3,6 +3,7 @@ import json
 from datetime import timedelta
 
 from .db import connect
+from .price_cache import daily_closes
 from .dip_replay import replay_daily_dips
 from .ml_forecaster import daily_close_series, evaluate_ml_horizon, MIN_FEATURE_HISTORY
 from .calibration import calibrate_matured_forecasts
@@ -24,13 +25,7 @@ def run():
                 if not cur.fetchone()[0]:
                     skipped += 1
                     continue
-                cur.execute(
-                    """select trade_date, close_price from long_term.daily_prices
-                       where stock_id=%s and is_complete=true and close_price>0
-                       order by trade_date""",
-                    (stock_id,),
-                )
-                rows = cur.fetchall()
+                rows = daily_closes(cur, stock_id)
                 if len(rows) < MIN_FEATURE_HISTORY + 25:
                     print(f"{symbol}: insufficient daily history ({len(rows)})")
                     skipped += 1
