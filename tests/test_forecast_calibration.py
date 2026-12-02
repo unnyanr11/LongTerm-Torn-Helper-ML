@@ -24,6 +24,16 @@ class ForecastCalibrationTests(unittest.TestCase):
         result = fit_calibration(predicted, actual)
         self.assertNotEqual(result["status"], "accepted")
 
+    def test_stable_bias_fallback_for_flat_forecasts(self):
+        result = fit_calibration([0.0] * 40, [0.012] * 40)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["method"], "bias_only")
+        self.assertEqual(result["scale"], 1.0)
+
+    def test_bias_fallback_must_still_win_the_holdout(self):
+        result = fit_calibration([0.0] * 40, [0.012] * 28 + [-0.012] * 12)
+        self.assertEqual(result["status"], "rejected")
+
     def test_apply_calibration_adjusts_log_return(self):
         calibration = {"scale": 1.0, "bias": 0.01}
         adjusted = apply_calibration(110.0, 100.0, calibration)

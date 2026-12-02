@@ -31,9 +31,14 @@ def fit_calibration(predicted_log_returns, actual_log_returns):
     design = np.column_stack([predicted[:split], np.ones(split)])
     scale, bias = np.linalg.lstsq(design, actual[:split], rcond=None)[0]
     scale, bias = float(scale), float(bias)
+    method = "affine"
     if not (MIN_SCALE <= scale <= MAX_SCALE and abs(bias) <= MAX_ABS_BIAS):
-        return {"status": "unsafe_parameters", "scale": scale, "bias": bias,
-                "samples": int(len(predicted))}
+        # A nearly flat prediction series can make the affine slope unstable.
+        # Fit a bounded bias on training residuals and leave the holdout untouched.
+        scale = 1.0
+        bias = float(np.clip(np.median(actual[:split] - predicted[:split]),
+                             -MAX_ABS_BIAS, MAX_ABS_BIAS))
+        method = "bias_only"
     raw_mae = float(np.mean(np.abs(actual[split:] - predicted[split:])))
     calibrated_mae = float(np.mean(np.abs(actual[split:] -
                                            (scale * predicted[split:] + bias))))
@@ -41,7 +46,7 @@ def fit_calibration(predicted_log_returns, actual_log_returns):
                    if raw_mae > 0 else 0.0)
     return {
         "status": "accepted" if improvement >= MIN_IMPROVEMENT else "rejected",
-        "scale": scale, "bias": bias, "samples": int(len(predicted)),
+        "scale": scale, "bias": bias, "method": method, "samples": int(len(predicted)),
         "training_samples": int(split), "holdout_samples": int(len(predicted) - split),
         "raw_holdout_mae": raw_mae, "calibrated_holdout_mae": calibrated_mae,
         "holdout_mae_improvement": float(improvement),
