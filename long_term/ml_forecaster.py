@@ -370,3 +370,22 @@ def evaluate_ml_horizon(prices, horizon_days, *, preferred_model=None, daily=Fal
         "folds_detail": fold_detail,
         "model_candidates": list(_models().keys()),
     }
+
+def fit_research_forecast(prices, horizon_days, *, features_at=None):
+    """Fit on matured daily outcomes when independent validation is unavailable."""
+    values = np.asarray(prices, dtype=float)
+    design, returns, _, _ = build_supervised(
+        values, horizon_days, daily=True, features_at=features_at
+    )
+    if len(returns) < MIN_SUPERVISED_ROWS:
+        return {}
+    model = _models()["ridge"]
+    model.fit(design, returns)
+    origin = _features(values, len(values) - 1).reshape(1, -1)
+    predicted_return = float(model.predict(origin)[0])
+    return {
+        "status": "research",
+        "selected_model": "ridge",
+        "algorithm_selection_source": "unvalidated_daily_fit",
+        "latest_predicted_price": float(values[-1] * np.exp(np.clip(predicted_return, -2.0, 2.0))),
+    }

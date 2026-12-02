@@ -17,13 +17,14 @@ from threadpoolctl import threadpool_limits
 from .db import connect
 from .calibration import (apply_calibration, calibrate_matured_forecasts,
                           get_active_calibration)
-from .ml_forecaster import (cache_origin_features, evaluate_ml_horizon, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
+from .ml_forecaster import (cache_origin_features, evaluate_ml_horizon, fit_research_forecast, daily_close_series, ROUND_TRIP_COST, MIN_EXPECTED_NET_RETURN)
 from .portfolio import build_portfolio_research
 from .stock_universe import STOCKS
 from .algorithm_registry import ensure_algorithm_registry
 
 MODEL_NAME = "multi_model_daily_ml_forecast"
-MODEL_VERSION = "6.0.0"
+MODEL_VERSION = "6.1.0"
+FORECAST_PRESETS = {7: 180, 15: 180, 30: 270, 60: 365, 90: 548, 180: 730, 365: 1461}
 MIN_TRAIN_POINTS = 26
 MIN_VALIDATION_POINTS = 3
 
@@ -248,6 +249,8 @@ def _fit_stock(symbol, rows, active_algorithms):
             offset = (selected[0][0] - rows[0][0]).days
 
             for horizon_name, horizon_days in FORECAST_HORIZONS:
+                if range_days != FORECAST_PRESETS[horizon_days]:
+                    continue
                 registry_entry = active_algorithms.get((range_days, horizon_days))
                 horizon_validation = evaluate_ml_horizon(
                     prices, horizon_days, daily=True,
@@ -256,7 +259,12 @@ def _fit_stock(symbol, rows, active_algorithms):
                 )
                 predicted = horizon_validation.get("latest_predicted_price")
                 if predicted is None:
-                    continue
+                    horizon_validation = {**horizon_validation, **fit_research_forecast(
+                        prices, horizon_days, features_at=lambda origin: features_at(offset + origin)
+                    )}
+                    predicted = horizon_validation.get("latest_predicted_price")
+                    if predicted is None:
+                        continue
 
                 forecast_validation = {
                     "analysis_range": range_name,
